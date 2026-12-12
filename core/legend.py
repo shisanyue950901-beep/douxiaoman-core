@@ -410,6 +410,199 @@ def _corroborating_color(fill, palette_rgb):
     return None
 
 
+def _field_shapes(gray):
+    """Recover small, separated characters without forcing a particular word length."""
+    import cv2 as cv
+
+    if min(gray.shape) < 4:
+        return None, []
+    delta = gray.astype(np.float32) - np.median(gray)
+    low, high = np.percentile(delta, (5, 95))
+    if max(-low, high) < 14:
+        return None, []
+    signal = cv.resize(delta if high > -low else -delta, None, fx=5, fy=5, interpolation=cv.INTER_CUBIC)
+    ink = np.clip(signal * 255 / max(1, np.percentile(signal, 99)), 0, 255).astype(np.uint8)
+    height, width = ink.shape
+    _, labels, stats, _ = cv.connectedComponentsWithStats((ink > 0.30 * 255).astype(np.uint8))
+    keep = [i for i, (x, y, w, h, area) in enumerate(stats[1:], 1)
+            if h >= 0.24 * height and y + h >= 0.38 * height and y <= 0.60 * height
+            and area > 25 and x > 0 and x + w < width]
+    mask = np.isin(labels, keep)
+    cuts = np.flatnonzero(np.diff(np.r_[False, mask.any(axis=0), False]))
+    boxes = []
+    for left, right in zip(cuts[::2], cuts[1::2], strict=True):
+        rows = np.flatnonzero(mask[:, left:right].any(axis=1))
+        top, bottom = rows[0], rows[-1] + 1
+        # At phone resolution two neighboring digits can touch. Split only
+        # unusually wide runs, then verify against whole-word OCR below.
+        pieces = max(1, round((right - left) / (0.85 * (bottom - top))))
+        bounds = np.rint(np.linspace(left, right, pieces + 1)).astype(int)
+        boxes.extend((a, top, b, bottom) for a, b in zip(bounds, bounds[1:]))
+    return ink, boxes
+
+
+def _shape_votes(ocr, ink, boxes, characters):
+    from tesserocr import PSM
+
+    votes = defaultdict(list)
+    if not boxes:
+        return votes
+    for sample in (ink, (ink > 80).astype(np.uint8) * 255, (ink > 120).astype(np.uint8) * 255):
+        for mode, stretch in ((PSM.SINGLE_LINE, 1), (PSM.SINGLE_WORD, 1.18), (PSM.RAW_LINE, 0.84)):
+            text, score = _read_strokes(ocr, sample, boxes, 34, mode, characters, stretch=stretch)
+            if text:
+                votes[text].append(score)
+    return votes
+
+
+def _split_code(ocr, gray, letters, codes, fill, palette_rgb, *, wide=False):
+    """Read the prefix separately so a thin leading digit can survive."""
+    ink, boxes = _field_shapes(gray)
+    if wide:
+        if len(boxes) < 3:
+            return None
+        # A wide capital can touch the crop or lose its left stem. Rejoin
+        # only fragments separated by less than half an original pixel.
+        if boxes[1][0] - boxes[0][2] > 2 or boxes[1][2] - boxes[0][0] > ink.shape[0]:
+            return None
+        boxes[:2] = [(0, 0, boxes[2][0], round(0.8 * ink.shape[0]))]
+    if not 2 <= len(boxes) <= 4 or fill is None:
+        return None
+    prefix = _shape_votes(ocr, ink, boxes[:1], letters)
+    suffix = _shape_votes(ocr, ink, boxes[1:], "0123456789")
+    candidates = []
+    for letter, first in prefix.items():
+        for digits, rest in suffix.items():
+            word = letter + digits
+            if len(letter) != 1 or len(word) != len(boxes) or word not in codes or max(rest) < 60:
+                continue
+            code = codes[word]
+            if code not in palette_rgb or np.linalg.norm(np.subtract(fill, palette_rgb[code])) > 20:
+                continue
+            if min(len(first), len(rest)) >= 2 and min(max(first), max(rest)) >= 65:
+                candidates.append(code)
+            elif code == _corroborating_color(fill, palette_rgb) and max(first) >= 40 and len(rest) >= 3:
+                candidates.append(code)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _digit_shapes(ink, boxes):
+    import cv2 as cv
+
+    for left, top, right, bottom in boxes:
+        digit = ink[top:bottom, left:right]
+        ratio = digit.shape[1] / digit.shape[0]
+        vector = cv.resize(digit, (18, 24), interpolation=cv.INTER_AREA).astype(float).ravel()
+        vector -= vector.mean()
+        yield ratio, vector / max(1, np.linalg.norm(vector))
+
+
+def _template_number(ink, boxes, templates):
+    """Require a clear best match for every digit in this footer's own typeface."""
+    if not 1 <= len(boxes) <= 6 or len({char for char, _, _ in templates}) < 10:
+        return None
+    word = ""
+    for width, shape in _digit_shapes(ink, boxes):
+        scores = defaultdict(float)
+        for char, reference_width, reference in templates:
+            score = shape @ reference - 0.45 * abs(width - reference_width)
+            scores[char] = max(scores[char], score)
+        best, second = sorted(scores, key=scores.get, reverse=True)[:2]
+        if scores[best] < 0.80 or scores[best] - scores[second] < 0.035:
+            return None
+        word += best
+    return word
+
+
+def _bracketed_count(ocr, field, height):
+    ink, boxes = _field_shapes(field)
+    votes = _shape_votes(ocr, ink, boxes, "0123456789()")
+    if len(votes) != 1:
+        return None
+    (text, scores), = votes.items()
+    if not re.fullmatch(r"\([0-9]{1,6}\)", text) or len(scores) < 6 or min(scores) < 70:
+        return None
+    # A diagonal watermark can join the last digit and right bracket.
+    # Check both parentheses and the gaps again above the baseline.
+    short, parts = _field_shapes(field[:round(height * 0.60) - round(height * 0.20)])
+    if len(parts) != len(text):
+        return None
+    repeat = _shape_votes(ocr, short, parts, "0123456789()")
+    if len(repeat) == 1 and len(repeat.get(text, [])) >= 6:
+        return text[1:-1]
+    return None
+
+
+def _matched_count(ocr, ink, boxes, templates):
+    word = _template_number(ink, boxes, templates)
+    if not word:
+        return None
+    scores = _shape_votes(ocr, ink, boxes, "0123456789").get(word, [])
+    if len(scores) >= 2 and max(scores) >= 40:
+        return word
+    if scores and all(max(_shape_votes(ocr, ink, [box], "0123456789").get(digit, [-1])) >= 70
+                      for box, digit in zip(boxes, word, strict=True)):
+        return word
+    return None
+
+
+def _compact_count(ocr, field):
+    """Re-read wide, square digits below the tile with two narrower aspect ratios."""
+    from tesserocr import PSM
+
+    ink, boxes = _field_shapes(field)
+    if not 1 <= len(boxes) <= 6:
+        return None
+    votes = Counter()
+    for stretch in (0.65, 0.75):
+        for image in (ink, (ink > 75).astype(np.uint8) * 255, (ink > 125).astype(np.uint8) * 255):
+            for mode, height in ((PSM.SINGLE_LINE, 32), (PSM.SINGLE_WORD, 40)):
+                text, score = _read_strokes(ocr, image, boxes, height, mode, "0123456789", stretch=stretch)
+                if len(text) == len(boxes) and text.isdigit() and score >= 60:
+                    votes[text] += 1
+    if len(votes) == 1 and max(votes.values()) >= 8:
+        return next(iter(votes))
+    return None
+
+
+def _footer_counts(ocr, gray, dark, results, slots):
+    """Recheck remaining slots. Never use the grid tally as a printed count."""
+    pending = [i for i, (_, _, _, code, count) in enumerate(results) if code and count is None]
+    if not pending:
+        return
+    templates = []
+    if dark:
+        # Freeze the known digits before any retries. Newly recovered numbers
+        # cannot enter the template bank, even for a later tile in the same row.
+        for (_, _, _, code, count), slot in zip(results, slots, strict=True):
+            x, y, w, h = slot[2]
+            if not code or not count or w >= 3 * h:
+                continue
+            _, field = _tile_fields(gray, x, y, w, h, dark, retry=True)
+            ink, boxes = _field_shapes(field)
+            if len(boxes) == len(count):
+                templates.extend((digit, width, vector) for digit, (width, vector) in
+                                 zip(count, _digit_shapes(ink, boxes), strict=True))
+
+    for i in pending:
+        row, column, fill, code, _ = results[i]
+        _, _, (x, y, w, h), _, _, _, lengths = slots[i]
+        if w >= 3 * h:
+            _, field = _tile_fields(gray, x, y, w, h, dark, retry=True)
+            count = _bracketed_count(ocr, field, h)
+        elif dark:
+            _, field = _tile_fields(gray, x, y, w, h, dark, retry=True)
+            ink, boxes = _field_shapes(field)
+            count = _matched_count(ocr, ink, boxes, templates)
+        elif w < 1.8 * h:
+            field = gray[y + h + round(h * 0.10):y + h + round(h * 0.50), max(0, x - 1):x + w + 1]
+            count = _compact_count(ocr, field)
+        else:
+            continue
+        if count and len(count) >= max(lengths, default=0):
+            results[i] = row, column, fill, code, count
+
+
 def _read_tiles(ocr, gray: np.ndarray, rows: list[list[tuple[int, int, int, int]]],
                 dark: bool, codes: set[str], rgb: np.ndarray,
                 swatches: list[LegendSwatch] | None,
@@ -489,6 +682,22 @@ def _read_tiles(ocr, gray: np.ndarray, rows: list[list[tuple[int, int, int, int]
                 if count is not None and len(count) < max(observed_lengths, default=0):
                     count = None
         results.append((row, column, fill, code, count))
+
+    # Recheck genuinely unread fields independently of both the grid and first-pass OCR.
+    for i, (row, column, fill, code, count) in enumerate(results):
+        if code is not None:
+            continue
+        x, y, w, h = slots[i][2]
+        field, _ = _tile_fields(gray, x, y, w, h, dark, retry=True)
+        code = _split_code(ocr, field, letters, lookup, fill, palette_rgb)
+        if code is None and dark:
+            dx = max(1, round(w * 0.04))
+            wider = gray[y + 1:y + round(h * 0.50), x + dx:x + w - dx]
+            code = _split_code(ocr, wider, letters, lookup, fill, palette_rgb, wide=True)
+        if code:
+            # Initial count OCR can be unreliable when the label was missing.
+            results[i] = row, column, fill, code, None
+    _footer_counts(ocr, gray, dark, results, slots)
 
     frequency = Counter(code for _, _, _, code, _ in results if code is not None)
     counts = {}

@@ -16,7 +16,7 @@ python3 -B -m core recognize pattern.jpg --palette palette.json --blank-code BLA
 | `--palette` | `mard-221` 使用 MARD 基础社区参考色卡。`example` 为默认 16 色示例卡。自定义路径仍读取 `{"name":"色卡名","colors":[{"code":"A1","rgb":[255,255,255]}]}`。 |
 | `--blank-code` | 可选。空格保留此色号并从颗数排除。色号须在所用色卡中，或者由 `--anchors` 提供确认为空格的格子，例如 `BLANK`。 |
 | `--anchors` | 可选，仅用于 `recognize` 命令和下方 Python 接口。文件每项为 `{"row":1,"column":3,"code":"H7"}`，行列从 1 开始。 |
-| `--threshold` | 可选，范围 `[0,1]`。置信度严格小于阈值的格子判为标红。JSON 的 `confidence_threshold` 返回实际生效的值。 |
+| `--threshold` | 可选，范围 `[0,1]`。置信度严格小于阈值或印刷色号与取色冲突的格子判为标红。JSON 的 `confidence_threshold` 返回实际生效的值。 |
 | `--review-limit` | 可选，正整数，默认 `40`。可疑清单最多返回这么多条。 |
 | `--expected-size` | 可选，已确认的列数×行数，例 `20x20`。自动检测的行列数与预期不符时报错。 |
 | `--output` | 可选，UTF-8 JSON 输出路径。省略时输出到标准输出。 |
@@ -37,7 +37,9 @@ def recognize_upload(image_bytes: bytes) -> dict:
 
 命令成功返回退出码 `0`。图像解码失败、参数无效或网格证据不足时返回 `2`，标准错误包含原因。Python 网格识别失败抛出 `core.grid.GridDetectionError`，它继承 `ValueError`。网格定位要求每个方向至少恢复三条格线，拟合格距至少 6 px。格线对齐冲突、疑似边界裁切和已知尺寸冲突均可触发网格失败。OCR 降级时仍可使用通过验证的网格结果。`photo` 入口继续接受照片及目标行列数。
 
-`recognize` 在常规网格定位失败后，会尝试拍屏照片预处理。它依据两轴格线周期定位图纸，校正透视，抑制高频摩尔纹并在亮度图上做局部对比度增强。验证边界和原图覆盖后裁掉外围区域，再用配置的色卡逐格取色。若发现边缘格未完整入镜，HTTP 返回 `422 grid_detection_failed` 并提示重拍。此分支按网格边界裁切，可能裁掉网格外的独立图例。格内印刷色号可供人工复核，识别输出仍由配置的色卡决定。
+`recognize` 在常规网格定位失败后，会尝试拍屏照片预处理。它依据两轴格线周期定位图纸，校正透视，抑制高频摩尔纹并在亮度图上做局部对比度增强。验证边界和原图覆盖后裁掉外围区域，再用配置的色卡逐格取色。若发现边缘格未完整入镜，HTTP 返回 `422 grid_detection_failed` 并提示重拍。此分支按网格边界裁切，可能裁掉网格外的独立图例。
+
+格内 OCR 在已验证的网格内按底色和印刷形状连接相邻格。相近的重复域共享一张代表裁片，每批最多提交 144 个裁片。拍屏从原图投影读取小字。重复小字按亚像素网格对齐后融合，再做局部对比度增强、灰度与二值多尺度批读。弱读数可用独立识别的图例色块或格角底色佐证，部分图例仍保留完整色卡候选。含可分笔画的重复色号可回读字母与数字。底色、字宽及笔画都相近的组可以相互佐证。只有本组也读到相应的整词或分字结果时才能采纳。经组间互证补出的色号不再作为其他组的参照。可信读数用于 `codes`、`counts` 和图例差值，证据不足时沿用 RGB 匹配。与 RGB 首选冲突的格优先进可疑清单。显式 `blank_code` 由取色规则判定，空白格跳过 OCR 并排除在颗数外。
 
 MARD 内置卡读取 `data/colorcard.mard-221.json`，其中 220 个有社区 RGB 的色号参与匹配。H1 的 RGB 缺失。拍屏时可按清楚的格内标签提供本图校准格。每格取四角内侧的像素中位数，同一色号的多个校准格再取中位数。校准 RGB 只在该次识别中覆盖对应色号，其余色号继续使用色卡参考值。Python 参数为 `anchors={(1, 3): "H7"}`。CLI 示例使用一份校准格数组文件。
 
@@ -78,13 +80,13 @@ curl --noproxy '*' -fsS -F image=@pattern.png 'http://127.0.0.1:8765/core/recogn
 | 413 | `image_too_large` | 超过图片上限 |
 | 415 | `unsupported_media_type` | 请求的内容类型不受支持 |
 | 422 | `grid_detection_failed` | 网格证据不足或与已知尺寸冲突 |
-| 503 | `ocr_unavailable` | 识别时无法使用 Tesseract OCR 或英文模型 |
+| 503 | `ocr_unavailable` | 格内或图例识别无法使用 Tesseract OCR 或英文模型 |
 
 ## Render Docker 部署
 
 在 Render 创建 Web Service，Language 选 `Docker`，Instance Type 选 `Free`。Root Directory 留空，Docker Build Context Directory 填 `.`，Dockerfile Path 填 `./core/Dockerfile`，Health Check Path 填 `/health`。Docker Command 留空，镜像启动后监听 `0.0.0.0` 和 Render 注入的 `PORT`，并通过 `--allow-origin` 放行 `https://shisanyue950901-beep.github.io`。参见 [Render Docker 部署](https://render.com/docs/docker)、[端口绑定](https://render.com/docs/web-services#port-binding)和[健康检查](https://render.com/docs/health-checks)。
 
-拍屏预处理重部署须同时推送 `core/grid.py` 和 `core/photo.py`。现有 Dockerfile 的 `COPY core/*.py` 会收录这两个文件，沿用 `core/requirements.txt` 锁定的依赖。部署后用 `/health` 和 `POST /core/recognize` 检查健康状态及识别结果。
+格内 OCR 更新涉及 `core/cell_ocr.py`、`core/recognition.py` 和 `core/legend.py`。Dockerfile 依 `core/requirements.txt` 安装锁定依赖，经 `chmod -R a+rX /app/core /app/data` 确保 UID 65534 能进入目录并读取 Python 模块和色卡。可用 `/health` 和 `POST /core/recognize` 检查健康状态与 `model_version`。
 
 部署镜像的启动命令默认加载 MARD 221 社区参考色卡。镜像包含该色卡和对应 MIT 许可。本地直接启动服务时可用 `--palette mard-221` 复现部署配置。
 
@@ -100,6 +102,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:10000/health
 
 ```bash
 PORT=10000 python3 -B -m core.server --host 0.0.0.0 \
+  --palette mard-221 \
   --allow-origin https://shisanyue950901-beep.github.io
 ```
 
@@ -108,7 +111,7 @@ PORT=10000 python3 -B -m core.server --host 0.0.0.0 \
 ```json
 {
   "status": "ok",
-  "model_version": "core-review-v2",
+  "model_version": "core-review-v6",
   "palette": "示例自定义色卡",
   "rows": 2,
   "columns": 3,
@@ -118,6 +121,7 @@ PORT=10000 python3 -B -m core.server --host 0.0.0.0 \
   "confidence_threshold": 0.70,
   "review_limit": 40,
   "suspicious_total": 1,
+  "cell_ocr": {"status": "not_found", "candidates": 0, "groups": 0, "batches": 0, "accepted": 0, "conflicts": 0},
   "x_lines": [12, 32, 52, 72],
   "y_lines": [10, 30, 50],
   "image_to_grid": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
@@ -152,10 +156,12 @@ PORT=10000 python3 -B -m core.server --host 0.0.0.0 \
 
 ### 图例校验和补格
 
-- `counts` 是网格识别颗数。`color_stats` 是网格与已确认图例色号的并集，按色号排序。三列依次显示 `recognized`、`legend`、`delta`。差值为识别减图例，负数表示少识别。图例读数缺失时两列为 `null`，界面可显示 `—`。
-- `legend.status` 为 `available` 时读到了可用记录。`partial` 表示部分色块未读出，或同一色号的 OCR 读数冲突，其余已确认项可用。`not_found` 表示未找到可确认的图例记录。CLI 和 Python 调用可返回 `unavailable`，表示候选图例区域存在而 OCR 或英文模型不可用。HTTP 服务遇到同类故障返回 `503 ocr_unavailable`。`inconsistent_codes` 仅列出可比较且差值非零的色号。自动通过校对前应核对哪些颜色有图例读数。
-- MVP 在网格外搜索 OCR 图例，支持常见的底部和侧栏排版。图例项由拉丁字母、数字色号、分隔符和整数颗数组成，例如 `F13: 112`、`B5 × 33`、`C3 17`。解析以当前色卡为准。无图例时仍可以用置信度及候选色号完成复核。
-- `suspicious_cells` 按置信度升序，分数相同依次按行、列排序。`candidate_codes` 按视觉色差升序给出最多 3 个色号，第一项为当前识别色。`reasons` 可包含 `low_visual_confidence`、`color_shift`、`legend_mismatch`。旧 `low_confidence` 返回同一批坐标、色号及分数。`suspicious_total` 统计全部低于阈值的格子。Python 调用方可用 `review_limit=None` 读取完整清单。
+- `counts` 是网格识别颗数。`color_stats` 是网格与图例中可确认色号的并集，按色号排序。三列依次显示 `recognized`、`legend`、`delta`。差值为识别减图例，负数表示少识别。图例颗数缺失时，`legend` 和 `delta` 均为 `null`。
+- `legend.status` 为 `available` 时读到了可用记录。`partial` 表示部分色块未读出，或同一色号的 OCR 读数冲突，其余已确认项可用。`not_found` 表示未找到可确认的图例记录。截图中已定位但无法确认色号和颗数配对的槽位列在 `legend.unread_slots` 中，每项含从 1 开始的图例行列 `row` 和 `column`、`code`（未确认时为 `null`）及 `status: "not_found"`。存在未读槽位时才返回这个字段。
+- Python 默认模式可返回 `unavailable`，表示候选图例区域存在而 OCR 或英文模型不可用。HTTP 服务遇到同类故障返回 `503 ocr_unavailable`。`inconsistent_codes` 仅列出差值非零的色号。
+- 截图图例按底部色块槽位读取，支持横排的同块色号和颗数、浅底色块下方颗数及深底色块内双行。补读时分开核验字母和数字。横排检查括号与位数，浅底小字检查缩窄后的多次读数，深底双行用同张图已确认的数字字形核验颗数。颗数直接读取自图例。格内 OCR 以图例初读为辅助，低清小字还可借助补读确认的色号和颗数，须有格内印刷与格角底色佐证。通用图例在网格外搜索底部或侧栏的印刷文本，支持 `F13: 112`、`B5 × 33`、`C3 17` 等写法。解析以当前色卡为准。无图例时仍可以用置信度及候选色号完成复核。
+- `cell_ocr.status` 为 `available` 时至少一格采用了印刷码。`not_found` 表示证据不足。`candidates` 是送读代表裁片覆盖的格数，`groups` 是初读的代表裁片数，`batches` 含补读在内实际提交给 Tesseract 的拼图张数。`accepted` 是采用印刷码的格数，包含由图例实测色块佐证的格子。`conflicts` 是其中与 RGB 首选不同的格数。Python 默认为可降级模式，OCR 故障以 `unavailable` 表示，`require_ocr=True` 时抛出 `OCRUnavailableError`。HTTP 返回 `503 ocr_unavailable`，CLI 以退出码 2 报错。
+- `suspicious_cells` 优先列出 `cell_ocr_conflict`，同类按置信度升序，分数相同时按行列排序。`candidate_codes` 的首项为采用的色号，随后按 RGB 距离补齐至多 3 个候选。`reasons` 还可包含 `low_visual_confidence`、`color_shift`、`legend_mismatch`。旧 `low_confidence` 返回同一批坐标、色号及分数。`suspicious_total` 统计全部低于阈值或印刷色号冲突的格子。Python 调用方可用 `review_limit=None` 读取完整清单。
 - 图例颗数大于 `0` 且网格识别颗数为 `0` 时生成 `missing_color_hints`。`candidate_cells` 根据显式空格（`blank`）或相似且过量的识别色（`color_similarity`）提供可复核位置。每色最多建议 `missing_count` 个位置，证据不足时坐标数组可为空。多个缺色提示的候选可重叠，由用户确认后编辑。
 
 ## 网格失败响应示例
@@ -185,4 +191,4 @@ python3 -B -m unittest discover -s core -v
 python3 -B -m core.blind_test --include-reference --report core/盲测报告.md
 ```
 
-OpenCV 提供轻度几何矫正和 OCR 色块去除。缺少 OpenCV 时，CLI 和 Python 调用仍可处理轴对齐网格。Linux 镜像使用 `tesserocr 2.9.1` wheel 内的 Tesseract 5.5.1，Docker 构建时校验 Debian 英文模型与盲测使用的 `tessdata_fast 4.1.0` 一致。依赖资料见 [OpenCV 许可证](https://opencv.org/license/)、[Tesseract 手册](https://tesseract-ocr.github.io/tessdoc/) 和 [tessdata_fast 模型](https://github.com/tesseract-ocr/tessdata_fast)。
+OpenCV 提供几何矫正、格内文字预处理和图例色块去除。Python 默认降级模式在缺少 OpenCV 时仍可尝试轴对齐网格的取色。Linux 镜像使用 `tesserocr 2.9.1` wheel 内的 Tesseract 5.5.1，Docker 构建时校验 Debian 英文模型与盲测使用的 `tessdata_fast 4.1.0` 一致。依赖资料见 [OpenCV 许可证](https://opencv.org/license/)、[Tesseract 手册](https://tesseract-ocr.github.io/tessdoc/) 和 [tessdata_fast 模型](https://github.com/tesseract-ocr/tessdata_fast)。

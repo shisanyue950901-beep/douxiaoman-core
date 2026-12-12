@@ -193,7 +193,7 @@ def _enhanced_ink(cv, patch, *, height=28, binary=False):
     return cv.addWeighted(ink, 1.65, cv.GaussianBlur(ink, (0, 0), 1.0), -0.65, 0)
 
 
-def _legend_matches(backgrounds, swatches, known_codes):
+def _legend_matches(backgrounds, swatches, known_codes, *, limit=12, margin=6):
     """Match to a unique nearby printed fill, including unknown swatches as competitors."""
     if len(swatches) < 2:
         return {}
@@ -205,7 +205,7 @@ def _legend_matches(backgrounds, swatches, known_codes):
         distances = np.linalg.norm(batch[:, None, :] - fills, axis=2)
         closest = np.argsort(distances, axis=1, kind="stable")[:, :2]
         first, second = np.take_along_axis(distances, closest, axis=1).T
-        for index in np.flatnonzero((first <= 12) & (second >= first + 6) & (first <= 0.60 * second)):
+        for index in np.flatnonzero((first <= limit) & (second >= first + margin) & (first <= 0.60 * second)):
             code = swatches[closest[index, 0]].code
             if code in known_codes and frequency[code] == 1:
                 matches[start + index] = code
@@ -414,7 +414,8 @@ def _retry_small_labels(cv, ocr, labels, votes, resolved):
     return _batch_count(tiles)
 
 
-def _read_labels(cv, gray, x_lines, y_lines, backgrounds, eligible, screenshot, lookup, swatches, palette):
+def _read_labels(cv, gray, x_lines, y_lines, backgrounds, eligible, screenshot, lookup, swatches, palette,
+                 verified_counts=None, extra=None):
     components, features, contrast = _group_cells(cv, gray, x_lines, y_lines, backgrounds, eligible, screenshot)
     flat_backgrounds = backgrounds.reshape(-1, 3)
     fills = _legend_matches(flat_backgrounds, swatches, set(lookup.values()))
@@ -425,6 +426,29 @@ def _read_labels(cv, gray, x_lines, y_lines, backgrounds, eligible, screenshot, 
     if minimum > 1:
         small = [cells for cells in components if len(cells) < minimum and any(cell in fills for cell in cells)]
         selected.extend(sorted(small, key=lambda cells: -max(contrast[cells]))[:12])
+
+        # A rare printed color may have no repeated component. Keep new tiles
+        # off the initial montage, where neighbors affect word segmentation.
+        if extra is not None and verified_counts and palette is not None and len(palette.colors) > 1:
+            nearby = _legend_matches(flat_backgrounds, swatches, verified_counts, limit=20, margin=10)
+            used = {i for cells in selected for i in cells}
+            rare = [cells for cells in components if cells[0] not in used and all(i in nearby for i in cells)
+                    and len({nearby[i] for i in cells}) == 1]
+            frequency = Counter(nearby.values())
+            rare.sort(key=lambda cells: (frequency[nearby[cells[0]]], -max(contrast[cells])))
+            if rare:
+                colors = np.array([np.median(flat_backgrounds[cells], axis=0) for cells in rare])
+                nearest, distances = palette.nearest(colors, 2)
+                for cells, pair, (best, second) in zip(rare, nearest, distances):
+                    code = nearby[cells[0]]
+                    if best > 10 or second - best < 3 or palette.colors[pair[0]].code != code:
+                        continue
+                    patch = _representative(cv, gray, x_lines, y_lines, cells, features)
+                    ink = _enhanced_ink(cv, patch)
+                    if ink is not None:
+                        extra.append(_Label(cells, patch, ink, code, code))
+                        if len(extra) >= 24:
+                            break
 
     labels, component_fills = [], []
     for cells in selected:
@@ -462,8 +486,107 @@ def _resolve_split(readings, split, codes, label, legend_counts):
     return None
 
 
+def _peer_readings(cv, labels, backgrounds, votes, splits, lookup, resolved, accepted):
+    """Use independent reads of similar print on this sheet, without propagating guesses."""
+    seeds = dict(resolved)
+    for i, (word, score) in splits.items():
+        if i in accepted and accepted[i] == lookup[word] and score >= 90:
+            seeds[i] = accepted[i]
+    sources = [i for i in seeds if len(labels[i].cells) >= 3]
+    if not sources:
+        return {}
+
+    # Different subpixel phases can separate identical print into several components.
+    # Compare normalized strokes only after checking the fill and the original width.
+    flat = backgrounds.reshape(-1, 3)
+    fills = np.array([np.median(flat[label.cells], axis=0) for label in labels])
+    widths = np.array([label.ink.shape[1] for label in labels])
+    vectors = np.array([cv.resize(label.ink, (40, 20), interpolation=cv.INTER_AREA).ravel()
+                        for label in labels], dtype=np.float32)
+    vectors -= vectors.mean(axis=1, keepdims=True)
+    vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1)
+    source_fills, source_widths = fills[sources], widths[sources]
+    recovered = {}
+    for i, label in enumerate(labels):
+        if i in seeds or len(label.cells) < 3 or (i in accepted and i not in splits):
+            continue
+        near = np.linalg.norm(source_fills - fills[i], axis=1) <= 25
+        near &= np.abs(source_widths - widths[i]) <= widths[i] * 0.18
+        peers = [sources[j] for j in np.flatnonzero(near)]
+        similar = {seeds[j] for j in peers if vectors[j] @ vectors[i] >= 0.85}
+        if len(similar) != 1:
+            continue
+        code, = similar
+        key = code.upper()
+        readings = [_normalize_reading(text, score, lookup, {key}) for text, score in votes[i]]
+        # A peer may corroborate a local reading, never supply a missing word.
+        split_agrees = i in splits and splits[i][0] == key and splits[i][1] >= 85
+        if any(match and match[0] != key and match[1] >= 75 and (match[2] or not split_agrees)
+               for match in readings):
+            continue
+        if any(match and match[0] == key for match in readings) or split_agrees:
+            recovered[i] = code
+    return recovered
+
+
+def _recover_small_print(cv, labels, backgrounds, votes, splits, lookup, palette, listed, accepted):
+    """Validate weak screenshot text against stroke count and corner colors."""
+    pending = [i for i, label in enumerate(labels) if i not in accepted or (
+        label.visual in listed and len(accepted[i]) < len(label.visual) and label.visual.startswith(accepted[i])
+    )]
+    if not pending or palette is None or len(palette.colors) < 2:
+        return
+    flat = backgrounds.reshape(-1, 3)
+    fills = np.array([np.median(flat[labels[i].cells], axis=0) for i in pending])
+    nearest, distances = palette.nearest(fills, 2)
+    for i, pair, errors in zip(pending, nearest, distances):
+        label = labels[i]
+        code = palette.colors[pair[0]].code
+        if lookup.get(code.upper()) != code:
+            continue
+        matches = [match for text, score in votes[i]
+                   if (match := _normalize_reading(text, score, lookup)) is not None]
+        prefix = any(text.startswith(code[0].upper()) for text, _ in votes[i])
+        if len(label.cells) < 3:
+            if (code == label.swatch == label.visual and code in listed and prefix
+                    and all(key == code.upper() or score < 60 for key, score, _ in matches)):
+                accepted[i] = code
+            continue
+        glyphs = _separate_glyphs(cv, label.ink)
+        # A pass with a missing letter can still confirm the *entire* suffix.
+        # Require independent support for the letter or a repeated suffix, and
+        # never use fragments to displace an accepted or clear literal word.
+        suffixes = sum(text == code[1:] for text, _ in votes[i])
+        if (i not in accepted and code == label.visual and len(label.cells) <= listed.get(code, 0)
+                and (not glyphs or len(glyphs) == len(code)) and suffixes and (prefix or suffixes >= 2)
+                and not any(key != code.upper() and (exact or score >= 75) for key, score, exact in matches)):
+            accepted[i] = code
+            continue
+        if not glyphs:
+            continue
+        # A truncated word is contradicted by the visible character gaps.
+        if any(key != code.upper() and score >= 60 and not (
+                code == label.visual and len(key) < len(glyphs) == len(code) and code.upper().startswith(key)
+        ) for key, score, _ in matches):
+            continue
+        if len(glyphs) == len(code) and errors[0] <= 8:
+            split, confidence = splits.get(i, (None, 0))
+            word = any(key == code.upper() and score >= 45 for key, score, _ in matches)
+            if ((code == label.visual and (word or (split == code.upper() and confidence >= 85)))
+                    or (code in listed and prefix and len(label.cells) <= listed[code])):
+                accepted[i] = code
+                continue
+        # Several OCR modes can mistake the same narrow digits for letters.
+        # Require both complete readings, all intervening gaps and a nearby fill.
+        if len(label.cells) >= 6 and len(matches) >= 2 and len({key for key, _, _ in matches}) == 1:
+            key = matches[0][0]
+            if len(key) == len(glyphs) and all(text[0] == key[0] for text, _ in votes[i] if text):
+                if any(palette.colors[j].code == lookup[key] and error <= 18 for j, error in zip(pair, errors)):
+                    accepted[i] = lookup[key]
+
+
 def read_cell_codes(rgb, pixels, x_lines, y_lines, transform, eligible, palette_codes, *, require_ocr=False,
-                    palette=None, legend_counts=None, legend_swatches=()):
+                    palette=None, legend_counts=None, legend_swatches=(), verified_counts=None):
     """Return trusted grid readings keyed by zero-based (row, column), plus OCR status."""
     codes = defaultdict(list)
     for code in palette_codes:
@@ -495,10 +618,11 @@ def read_cell_codes(rgb, pixels, x_lines, y_lines, transform, eligible, palette_
         screenshot = np.shares_memory(rgb, pixels)
         small_text = screenshot and min(np.median(np.diff(x_lines)), np.median(np.diff(y_lines))) < 22
         gray, x_lines, y_lines = _ocr_plane(cv, rgb, pixels, x_lines, y_lines, transform)
+        extra = []
         labels = _read_labels(cv, gray, x_lines, y_lines, backgrounds, eligible, screenshot, lookup,
-                              legend_swatches, palette)
-        groups = len(labels)
-        candidates = sum(len(label.cells) for label in labels)
+                              legend_swatches, palette, verified_counts if small_text else None, extra)
+        groups = len(labels) + len(extra)
+        candidates = sum(len(label.cells) for label in labels + extra)
         if not groups:
             return {}, CellOCR("not_found")
 
@@ -527,14 +651,30 @@ def read_cell_codes(rgb, pixels, x_lines, y_lines, transform, eligible, palette_
                 batches += _retry_small_labels(cv, ocr, labels, votes, resolved)
             splits, split_batches = _read_separate_glyphs(cv, ocr, labels, lookup, resolved)
             batches += split_batches
+            if extra:
+                ocr.SetPageSegMode(PSM.SINGLE_BLOCK)
+                ocr.SetVariable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
+                tiles = [255 - label.ink for label in extra]
+                for offset, reading in _read_tiles(ocr, tiles):
+                    votes[len(labels) + offset].append(reading)
+                batches += _batch_count(tiles)
+                labels.extend(extra)
     except (ImportError, OSError, RuntimeError, cv.error) as exc:
         return unavailable(exc)
 
-    trusted = {}
+    accepted = {}
     for index, label in enumerate(labels):
         code = resolved.get(index) or _component_reading(votes[index], lookup, label, legend_counts, allow_swatch=True)
         if code is None and index in splits:
             code = _resolve_split(votes[index], splits[index], lookup, label, legend_counts)
         if code is not None:
-            trusted.update(dict.fromkeys((divmod(cell, eligible.shape[1]) for cell in label.cells), code))
+            accepted[index] = code
+    try:
+        accepted.update(_peer_readings(cv, labels, backgrounds, votes, splits, lookup, resolved, accepted))
+        if small_text:
+            _recover_small_print(cv, labels, backgrounds, votes, splits, lookup, palette,
+                                 verified_counts or {}, accepted)
+    except cv.error as exc:
+        return unavailable(exc)
+    trusted = {divmod(cell, eligible.shape[1]): code for index, code in accepted.items() for cell in labels[index].cells}
     return trusted, CellOCR("available" if trusted else "not_found", candidates, groups, batches, len(trusted))

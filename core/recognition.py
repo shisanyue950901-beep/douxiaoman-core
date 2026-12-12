@@ -83,7 +83,7 @@ class Recognition(Pattern):
     review_limit: int | None
     suspicious_total: int
     status: str = "ok"
-    model_version: str = "core-review-v5"
+    model_version: str = "core-review-v6"
     cell_ocr: CellOCR = CellOCR("not_found")
 
     def to_payload(self, palette: Palette) -> dict:
@@ -357,13 +357,14 @@ def recognize_pattern(
         # Preserve the more specific grid OCR error when both stages lack the same engine.
         legend_error = exc
         legend_status, legend_counts = "unavailable", {}
-    # Supplementary legend readings are used for reconciliation after the grid
-    # has been scored. A new legend count cannot itself cause a grid match.
+    # Keep initial swatch evidence separate. Supplemental pairs can support
+    # small print with independent stroke and corner-color evidence.
     printed, cell_ocr = read_cell_codes(
         rgb, pixels, x_lines, y_lines, transform, eligible, palette_codes,
         require_ocr=require_ocr, palette=palette,
         legend_counts=grid_evidence.counts if legend_status != "unavailable" else {},
         legend_swatches=grid_evidence.swatches if legend_status != "unavailable" else (),
+        verified_counts=legend_counts,
     )
     if legend_error is not None:
         raise legend_error
