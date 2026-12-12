@@ -10,6 +10,7 @@ from PIL import Image, ImageOps
 from .grid import GridDetectionError, locate_grid
 from .legend import Legend, read_legend
 from .palette import EXAMPLE_PALETTE, Palette, Swatch
+from .screenshot import prepare_screenshot
 
 
 @dataclass(frozen=True)
@@ -256,7 +257,14 @@ def recognize_pattern(
     palette_codes = {color.code for color in palette.colors}
     if blank_code is not None and blank_code not in palette_codes and blank_code not in (anchors or {}).values():
         raise ValueError("空白色号必须在所用色卡中")
-    pixels, x_lines, y_lines, transform = locate_grid(np.asarray(_rgb_image(image)))
+    rgb = np.asarray(_rgb_image(image))
+    screenshot = prepare_screenshot(rgb)
+    if screenshot is None:
+        pixels, x_lines, y_lines, transform = locate_grid(rgb)
+    else:
+        pixels, x_lines, y_lines, transform = (
+            screenshot.pixels, screenshot.x_lines, screenshot.y_lines, screenshot.transform,
+        )
     size = (len(x_lines) - 1, len(y_lines) - 1)
     if expected_size is not None and size != expected_size:
         raise GridDetectionError(f"网格尺寸为 {size[0]}×{size[1]}，预期为 {expected_size[0]}×{expected_size[1]}，"
@@ -305,7 +313,8 @@ def recognize_pattern(
     if blank_code is not None:
         counts.pop(blank_code, None)
         palette_codes.remove(blank_code)
-    legend_status, legend_counts = read_legend(pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr)
+    legend_status, legend_counts = read_legend(pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr,
+                                               legend_strip=screenshot.legend if screenshot is not None else None)
     stats = []
     for code in sorted(counts.keys() | legend_counts.keys()):
         recognized, listed = counts.get(code, 0), legend_counts.get(code)

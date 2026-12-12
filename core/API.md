@@ -86,7 +86,7 @@ curl --noproxy '*' -fsS -F image=@pattern.png 'http://127.0.0.1:8765/core/recogn
 
 拍屏预处理重部署须同时推送 `core/grid.py` 和 `core/photo.py`。现有 Dockerfile 的 `COPY core/*.py` 会收录这两个文件，沿用 `core/requirements.txt` 锁定的依赖。部署后用 `/health` 和 `POST /core/recognize` 检查健康状态及识别结果。
 
-镜像也包含 MARD 色卡与对应 MIT 许可。启用时在服务启动命令追加 `--palette mard-221`。
+部署镜像的启动命令默认加载 MARD 221 社区参考色卡。镜像包含该色卡和对应 MIT 许可。本地直接启动服务时可用 `--palette mard-221` 复现部署配置。
 
 在项目根目录执行以下命令构建和运行镜像。
 
@@ -153,7 +153,7 @@ PORT=10000 python3 -B -m core.server --host 0.0.0.0 \
 ### 图例校验和补格
 
 - `counts` 是网格识别颗数。`color_stats` 是网格与已确认图例色号的并集，按色号排序。三列依次显示 `recognized`、`legend`、`delta`。差值为识别减图例，负数表示少识别。图例读数缺失时两列为 `null`，界面可显示 `—`。
-- `legend.status` 为 `available` 时至少读到一项可用记录。`partial` 表示部分色号的 OCR 读数并列冲突，其余已确认项可用。`not_found` 表示未找到可确认的图例记录。CLI 和 Python 调用可返回 `unavailable`，表示候选图例区域存在而 OCR 或英文模型不可用。HTTP 服务遇到同类故障返回 `503 ocr_unavailable`。`inconsistent_codes` 仅列出可比较且差值非零的色号。自动通过校对前应核对哪些颜色有图例读数。
+- `legend.status` 为 `available` 时读到了可用记录。`partial` 表示部分色块未读出，或同一色号的 OCR 读数冲突，其余已确认项可用。`not_found` 表示未找到可确认的图例记录。CLI 和 Python 调用可返回 `unavailable`，表示候选图例区域存在而 OCR 或英文模型不可用。HTTP 服务遇到同类故障返回 `503 ocr_unavailable`。`inconsistent_codes` 仅列出可比较且差值非零的色号。自动通过校对前应核对哪些颜色有图例读数。
 - MVP 在网格外搜索 OCR 图例，支持常见的底部和侧栏排版。图例项由拉丁字母、数字色号、分隔符和整数颗数组成，例如 `F13: 112`、`B5 × 33`、`C3 17`。解析以当前色卡为准。无图例时仍可以用置信度及候选色号完成复核。
 - `suspicious_cells` 按置信度升序，分数相同依次按行、列排序。`candidate_codes` 按视觉色差升序给出最多 3 个色号，第一项为当前识别色。`reasons` 可包含 `low_visual_confidence`、`color_shift`、`legend_mismatch`。旧 `low_confidence` 返回同一批坐标、色号及分数。`suspicious_total` 统计全部低于阈值的格子。Python 调用方可用 `review_limit=None` 读取完整清单。
 - 图例颗数大于 `0` 且网格识别颗数为 `0` 时生成 `missing_color_hints`。`candidate_cells` 根据显式空格（`blank`）或相似且过量的识别色（`color_similarity`）提供可复核位置。每色最多建议 `missing_count` 个位置，证据不足时坐标数组可为空。多个缺色提示的候选可重叠，由用户确认后编辑。
