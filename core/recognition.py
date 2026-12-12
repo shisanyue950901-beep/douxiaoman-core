@@ -9,7 +9,7 @@ from PIL import Image, ImageOps
 
 from .cell_ocr import CellOCR, read_cell_codes
 from .grid import GridDetectionError, locate_grid
-from .legend import Legend, OCRUnavailableError, read_legend
+from .legend import Legend, LegendGridEvidence, OCRUnavailableError, read_legend
 from .palette import EXAMPLE_PALETTE, Palette, Swatch
 from .screenshot import prepare_screenshot
 
@@ -83,8 +83,14 @@ class Recognition(Pattern):
     review_limit: int | None
     suspicious_total: int
     status: str = "ok"
-    model_version: str = "core-review-v4"
+    model_version: str = "core-review-v5"
     cell_ocr: CellOCR = CellOCR("not_found")
+
+    def to_payload(self, palette: Palette) -> dict:
+        payload = super().to_payload(palette)
+        if not self.legend.unread_slots:
+            payload["legend"].pop("unread_slots")
+        return payload
 
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.70
@@ -338,20 +344,27 @@ def recognize_pattern(
     eligible = visual_codes != blank_code if blank_code is not None else np.ones(visual_codes.shape, dtype=bool)
     if blank_code is not None:
         palette_codes.remove(blank_code)
-    legend_swatches = []
+    grid_evidence = LegendGridEvidence()
+    unread_slots = []
     legend_error = None
     try:
         legend_status, legend_counts = read_legend(
-            pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr, swatches=legend_swatches,
-            legend_strip=screenshot.legend if screenshot is not None else None,
+            pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr, grid_evidence=grid_evidence,
+            legend_strip=screenshot.legend if screenshot is not None else None, unread=unread_slots,
+            palette_rgb={color.code: color.rgb for color in palette.colors if color.code in palette_codes},
         )
     except OCRUnavailableError as exc:
         # Preserve the more specific grid OCR error when both stages lack the same engine.
         legend_error = exc
         legend_status, legend_counts = "unavailable", {}
-    printed, cell_ocr = read_cell_codes(rgb, pixels, x_lines, y_lines, transform, eligible,
-                                        palette_codes, require_ocr=require_ocr, palette=palette, legend_counts=legend_counts,
-                                        legend_swatches=legend_swatches if legend_status != "unavailable" else ())
+    # Supplementary legend readings are used for reconciliation after the grid
+    # has been scored. A new legend count cannot itself cause a grid match.
+    printed, cell_ocr = read_cell_codes(
+        rgb, pixels, x_lines, y_lines, transform, eligible, palette_codes,
+        require_ocr=require_ocr, palette=palette,
+        legend_counts=grid_evidence.counts if legend_status != "unavailable" else {},
+        legend_swatches=grid_evidence.swatches if legend_status != "unavailable" else (),
+    )
     if legend_error is not None:
         raise legend_error
     selected = visual_codes.copy()
@@ -363,11 +376,13 @@ def recognize_pattern(
     counts = _counts(codes)
     if blank_code is not None:
         counts.pop(blank_code, None)
+    unread_codes = {slot.code for slot in unread_slots if slot.code is not None}
     stats = []
-    for code in sorted(counts.keys() | legend_counts.keys()):
+    for code in sorted(counts.keys() | legend_counts.keys() | unread_codes):
         recognized, listed = counts.get(code, 0), legend_counts.get(code)
         stats.append(ColorStat(code, recognized, listed, recognized - listed if listed is not None else None))
-    legend = Legend(legend_status, legend_counts, [stat.code for stat in stats if stat.delta not in (0, None)])
+    legend = Legend(legend_status, legend_counts, [stat.code for stat in stats if stat.delta not in (0, None)],
+                    unread_slots)
     hints = _missing_hints(stats, selected, candidates, distances, blank_code)
     visual, confidence, legend_review = _review_scores(
         samples, bright_samples, spread, palette, indices, distances, candidates, selected, stats, hints,

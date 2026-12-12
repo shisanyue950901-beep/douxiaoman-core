@@ -1,7 +1,7 @@
 """从网格外的图例读取色号与颗数，仅接受色卡中的色号。"""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 
 import numpy as np
@@ -9,16 +9,33 @@ from PIL import Image, ImageOps
 
 
 @dataclass(frozen=True)
+class LegendSwatch:
+    code: str | None
+    rgb: tuple[int, int, int]
+
+
+@dataclass
+class LegendGridEvidence:
+    """The initial legend readings used as corroboration by grid OCR."""
+
+    counts: dict[str, int] = field(default_factory=dict)
+    swatches: list[LegendSwatch] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class UnreadLegendSlot:
+    row: int
+    column: int
+    code: str | None
+    status: str = "not_found"
+
+
+@dataclass(frozen=True)
 class Legend:
     status: str
     counts: dict[str, int]
     inconsistent_codes: list[str]
-
-
-@dataclass(frozen=True)
-class LegendSwatch:
-    code: str | None
-    rgb: tuple[int, int, int]
+    unread_slots: list[UnreadLegendSlot] = field(default_factory=list)
 
 
 class OCRUnavailableError(RuntimeError):
@@ -121,10 +138,13 @@ def _tile_rows(gray: np.ndarray, pitch: float) -> tuple[bool, list[list[tuple[in
             step, start = np.polyfit(slots, lefts, 1)
             if np.any(np.abs(lefts - start - step * slots) > 0.18 * w) or len(row) < 0.55 * (slots[-1] + 1):
                 continue
-            fitted.append([(round(start + step * slot), y, w, min(h, height - y)) for slot in range(slots[-1] + 1)])
+            positions = np.rint(start + step * np.arange(slots[-1] + 1)).astype(int)
+            if positions[0] < 0 or positions[-1] + w > width or np.min(np.diff(positions)) < 0.95 * w:
+                continue
+            fitted.append([(x, y, w, min(h, height - y)) for x in positions])
         candidates.append((sum(map(len, fitted)), dark, fitted))
     _, dark, rows = max(candidates, key=lambda item: item[0])
-    return dark, rows
+    return dark, sorted(rows, key=lambda row: row[0][1])
 
 
 def _tile_ink(gray: np.ndarray) -> np.ndarray:
@@ -155,7 +175,7 @@ def _glyphs(ink: np.ndarray) -> tuple[np.ndarray, list[tuple[int, int, int, int]
 
 
 def _tile_text(ocr, ink: np.ndarray, characters: str, normalize, *, digits: bool = False,
-               units: bool = False) -> str | None:
+               units: bool = False, observed_lengths: set[int] | None = None) -> str | None:
     from tesserocr import PSM
 
     binary, boxes = _glyphs(ink)
@@ -201,6 +221,10 @@ def _tile_text(ocr, ink: np.ndarray, characters: str, normalize, *, digits: bool
         value = normalize(ocr.GetUTF8Text().strip())
         if value is not None:
             votes[value].append(ocr.MeanTextConf())
+    if observed_lengths is not None and digit_count and any(
+        len(value) == digit_count and max(scores) >= 55 for value, scores in votes.items()
+    ):
+        observed_lengths.add(digit_count)
     confirmed = [value for value, scores in votes.items() if len(scores) >= 2 and max(scores) >= 60
                  and (digit_count is None or len(value) == digit_count)]
     if len(confirmed) == 1 and digits and any(value != confirmed[0] and len(value) == digit_count and max(scores) >= 55
@@ -209,9 +233,189 @@ def _tile_text(ocr, ink: np.ndarray, characters: str, normalize, *, digits: bool
     return confirmed[0] if len(confirmed) == 1 else None
 
 
+def _horizontal_fields(gray, x, y, w, h):
+    line = _tile_ink(gray[y + round(h * 0.14):y + round(h * 0.86), x:x + w - 2])
+    _, boxes = _glyphs(line)
+    if len(boxes) < 2:
+        return line[:, :0], line[:, :0]
+    starts = [left for left, _, _, _ in boxes]
+    ends = [left + width for left, _, width, _ in boxes]
+    gaps = np.asarray(starts[1:]) - ends[:-1]
+    text_height = np.median([box[3] for box in boxes])
+    breaks = np.flatnonzero(gaps > text_height)
+    if not len(breaks):
+        return line[:, :0], line[:, :0]
+    end_of_code = breaks[0]
+    later_breaks = np.flatnonzero(gaps[end_of_code + 1:] > 0.7 * text_height)
+    end_count = ends[end_of_code + 1 + later_breaks[0]] if len(later_breaks) else line.shape[1]
+    return line[:, :ends[end_of_code] + 3], line[:, starts[end_of_code + 1] - 2:end_count + 2]
+
+
+def _tile_fields(gray, x, y, w, h, dark, *, retry=False):
+    dx = max(2, round(w * 0.08))
+    if w >= 3 * h:
+        if not retry:
+            return _horizontal_fields(gray, x, y, w, h)
+        # The horizontal layout aligns both fields to the left within each tile.
+        # A second, tighter crop avoids diagonal watermark fragments in the gap.
+        return (gray[y + round(h * 0.21):y + round(h * 0.76), x + round(h * 0.07):x + round(h * 1.10)],
+                gray[y + round(h * 0.20):y + round(h * 0.77), x + round(h * 1.31):x + round(h * 2.90)])
+    if dark:
+        if retry:
+            return (gray[y + 1:y + round(h * 0.50), x + dx:x + w - dx],
+                    gray[y + round(h * 0.55):y + round(h * 0.87), x + dx:x + w - dx])
+        split = y + round(h * 0.52)
+        start, end = y + 1, y + round(h * 0.93)
+    else:
+        split = y + h
+        if retry and w < 1.8 * h:
+            return (gray[y + round(h * 0.37):y + round(h * 0.71), x + dx:x + w - dx],
+                    gray[split + round(h * 0.11):split + round(h * 0.47), x + dx:x + w - dx])
+        start = y + round(h * (0.28 if retry else 0.20))
+        end = split + round(h * 0.58)
+    return gray[start:split - 1, x + dx:x + w - dx], gray[split:end, x + dx:x + w - dx]
+
+
+def _stroke_fields(gray, *, light, units):
+    import cv2 as cv
+
+    if min(gray.shape) < 4:
+        return
+    residual = gray.astype(np.float32) - np.median(gray)
+    for sign in (-1, 1) if light else (-1,):
+        signal = cv.resize(sign * residual, None, fx=4, fy=4, interpolation=cv.INTER_CUBIC)
+        peak = signal.max()
+        if peak < 20:
+            continue
+        height, width = signal.shape
+        ink = np.clip(signal * (255 / (0.86 * peak)), 0, 255).astype(np.uint8)
+        for level in (0.35, 0.47, 0.58):
+            mask = (signal >= max(12, peak * level)).astype(np.uint8)
+            _, labels, stats, _ = cv.connectedComponentsWithStats(mask)
+            keep = [index for index, (x, y, w, h, area) in enumerate(stats[1:], 1)
+                    if x > 0 and x + w < width and h >= 0.29 * height and area >= 12
+                    and y + h >= 0.40 * height and y <= 0.60 * height]
+            mask = np.isin(labels, keep)
+            cuts = np.flatnonzero(np.diff(np.r_[False, mask.any(axis=0), False]))
+            boxes = []
+            for left, right in zip(cuts[::2], cuts[1::2], strict=True):
+                if right - left >= 2:
+                    ys = np.flatnonzero(mask[:, left:right].any(axis=1))
+                    boxes.append((left, int(ys[0]), right, int(ys[-1] + 1)))
+            if units and len(boxes) > 1:
+                widths = [right - left for left, _, right, _ in boxes]
+                left, top, right, bottom = boxes[-1]
+                if right - left >= 0.78 * (bottom - top) and widths[-1] >= 1.2 * np.median(widths[:-1]):
+                    boxes.pop()
+            if boxes:
+                yield ink, mask.astype(np.uint8) * 255, boxes
+
+
+def _read_strokes(ocr, ink, boxes, height, mode, characters, *, stretch=1):
+    left, right = boxes[0][0], boxes[-1][2]
+    top, bottom = min(box[1] for box in boxes), max(box[3] for box in boxes)
+    image = Image.fromarray(255 - ink[top:bottom, left:right])
+    width = round(stretch * image.width * height / image.height)
+    image = image.resize((max(1, width), height), Image.Resampling.LANCZOS)
+    ocr.SetVariable("tessedit_char_whitelist", characters)
+    ocr.SetPageSegMode(mode)
+    ocr.SetImage(ImageOps.expand(image, border=11, fill=255))
+    return ocr.GetUTF8Text().strip(), ocr.MeanTextConf()
+
+
+def _retry_text(ocr, gray, letters, normalize, *, count=False, parentheses=False, units=False,
+                corroborate=False, color_code=None):
+    from tesserocr import PSM
+
+    digits = "0123456789"
+    words, split = defaultdict(list), defaultdict(list)
+    for ink, mask, boxes in _stroke_fields(gray, light=not count or parentheses, units=units):
+        if parentheses:
+            if len(boxes) < 3 or any(right - left >= 0.57 * (bottom - top)
+                                     for left, top, right, bottom in (boxes[0], boxes[-1])):
+                continue
+            boxes = boxes[1:-1]
+        length = len(boxes)
+        heights = [bottom - top for _, top, _, bottom in boxes]
+        if not (1 if count else 2) <= length <= 6 or min(heights) < 0.63 * max(heights):
+            continue
+        if any(right - left >= 1.3 * (bottom - top) for left, top, right, bottom in boxes):
+            continue
+        characters = digits if count else letters + digits
+        saw_word = False
+        for sample, height, mode, stretch in ((mask, 30, PSM.SINGLE_LINE, 1), (ink, 42, PSM.SINGLE_LINE, 1),
+                                              (ink, 34, PSM.SINGLE_WORD, 1.16)):
+            raw, confidence = _read_strokes(ocr, sample, boxes, height, mode, characters, stretch=stretch)
+            value = normalize(raw)
+            # A speck can split a letter into two components. Strong color
+            # corroboration tolerates an extra fragment for code OCR only.
+            if value and (len(value) == length or (value == color_code and len(value) == length - 1)):
+                words[value].append(confidence)
+                saw_word |= confidence >= 35
+        # Read the characters separately only when the column gaps are explicit.
+        if not saw_word:
+            continue
+        glyphs = [_read_strokes(ocr, ink, [box], 38, PSM.SINGLE_CHAR, digits if count or index else letters)
+                  for index, box in enumerate(boxes)]
+        if all(len(raw) == 1 for raw, _ in glyphs):
+            value = normalize("".join(raw for raw, _ in glyphs))
+            if value:
+                split[value].append(min(confidence for _, confidence in glyphs))
+
+    winners = []
+    for value, scores in words.items():
+        corroborated = max(split.get(value, [-1])) >= 70
+        high = sum(score >= 62 for score in scores)
+        if corroborate and not corroborated:
+            continue
+        if (high >= 2 and max(scores) >= 78) or (corroborated and max(scores) >= 50):
+            winners.append(value)
+    if count and len(winners) > 1:
+        # A shorter crop may have dropped a digit. Keep a longer result only
+        # with a complete split reading and no competing same-length result.
+        longest = max(map(len, winners))
+        winners = [value for value in winners if len(value) == longest
+                   and (max(split.get(value, [-1])) >= 70 or sum(score >= 70 for score in words[value]) >= 4)]
+    if not count and color_code in words and color_code not in winners:
+        scores = words[color_code]
+        if len(scores) >= 2 and (max(scores) >= 35 or max(split.get(color_code, [-1])) >= 65):
+            winners.append(color_code)
+    if len(winners) != 1:
+        return None
+    value = winners[0]
+    rivals = words.keys() | split.keys()
+    if any(other != value and (not count or len(other) >= len(value))
+           and max([*words[other], *split[other]]) >= 65 for other in rivals):
+        return None
+    return value
+
+
+def _swatch_rgb(rgb, x, y, w, h, dark):
+    top, bottom = y + round(0.13 * h), y + round((0.48 if dark else 0.85) * h)
+    left, right = max(0, x + round(0.11 * w)), x + round(0.89 * w)
+    fill = rgb[top:bottom, left:right]
+    if fill.size:
+        return tuple(np.rint(np.median(fill, axis=(0, 1))).astype(int).tolist())
+    return None
+
+
+def _corroborating_color(fill, palette_rgb):
+    if fill is None or len(palette_rgb) < 2:
+        return None
+    codes = tuple(palette_rgb)
+    distances = np.linalg.norm(np.asarray(tuple(palette_rgb.values())) - fill, axis=1)
+    first, second = np.argsort(distances, kind="stable")[:2]
+    if distances[first] <= 14 and distances[second] - distances[first] >= 7:
+        return codes[first]
+    return None
+
+
 def _read_tiles(ocr, gray: np.ndarray, rows: list[list[tuple[int, int, int, int]]],
                 dark: bool, codes: set[str], rgb: np.ndarray,
-                swatches: list[LegendSwatch] | None) -> tuple[str, dict[str, int]]:
+                swatches: list[LegendSwatch] | None,
+                unread: list[UnreadLegendSlot] | None,
+                palette_rgb: dict[str, tuple[int, int, int]],
+                grid_evidence: LegendGridEvidence | None) -> tuple[str, dict[str, int]]:
     letters = "".join(sorted({char.upper() for code in codes for char in code if char.isascii() and char.isalpha()}))
     digits = "0123456789"
     lookup = {code.upper(): code for code in codes}
@@ -227,49 +431,76 @@ def _read_tiles(ocr, gray: np.ndarray, rows: list[list[tuple[int, int, int, int]
         match = re.fullmatch(r"(?:([0-9]{1,6})|\(\s*([0-9]{1,6})\s*\))", text)
         return (match[1] or match[2]) if match else None
 
-    readings = defaultdict(set)
-    for row in rows:
-        for x, y, w, h in row:
-            if w >= 3 * h:
-                line = _tile_ink(gray[y + round(h * 0.14):y + round(h * 0.86), x:x + w - 2])
-                _, boxes = _glyphs(line)
-                if len(boxes) < 2:
-                    continue
-                starts = [left for left, _, _, _ in boxes]
-                ends = [left + width for left, _, width, _ in boxes]
-                gaps = np.asarray(starts[1:]) - ends[:-1]
-                text_height = np.median([box[3] for box in boxes])
-                breaks = np.flatnonzero(gaps > text_height)
-                if not len(breaks):
-                    continue
-                end_of_code = breaks[0]
-                later_breaks = np.flatnonzero(gaps[end_of_code + 1:] > 0.7 * text_height)
-                end_count = ends[end_of_code + 1 + later_breaks[0]] if len(later_breaks) else line.shape[1]
-                code_ink = line[:, :ends[end_of_code] + 3]
-                count_ink = line[:, starts[end_of_code + 1] - 2:end_count + 2]
-            else:
-                dx = max(2, round(w * 0.08))
-                split = round(h * 0.52) if dark else h
-                start = y + 1 if dark else y + round(h * 0.20)
-                after = y + round(h * 0.93) if dark else y + h + round(h * 0.58)
-                code_ink = _tile_ink(gray[start:y + split - 1, x + dx:x + w - dx])
-                count_ink = _tile_ink(gray[y + split:after, x + dx:x + w - dx])
+    slots = []
+    initial_counts = defaultdict(set)
+    for row_number, row in enumerate(rows, 1):
+        for column, (x, y, w, h) in enumerate(row, 1):
+            horizontal = w >= 3 * h
+            units = not dark and not horizontal
+            fields = _tile_fields(gray, x, y, w, h, dark)
+            code_ink, count_ink = fields if horizontal else map(_tile_ink, fields)
             code = _tile_text(ocr, code_ink, letters + digits, code_value)
-            if swatches is not None:
-                # The lower half of a dark-theme tile contains the count on a different fill.
-                top, bottom = y + round(0.13 * h), y + round((0.48 if dark else 0.85) * h)
-                left, right = max(0, x + round(0.11 * w)), x + round(0.89 * w)
-                fill = rgb[top:bottom, left:right]
-                if fill.size:
-                    rgb_fill = tuple(np.rint(np.median(fill, axis=(0, 1))).astype(int).tolist())
-                    swatches.append(LegendSwatch(code, rgb_fill))
-            if code is None:
-                continue
-            count = _tile_text(ocr, count_ink, digits + "()", count_value, digits=w < 3 * h,
-                               units=not dark and w < 3 * h)
-            if count is not None:
-                readings[code].add(int(count))
-    counts = {code: next(iter(values)) for code, values in readings.items() if len(values) == 1}
+            count = None
+            observed_lengths = set()
+            if code is not None or not horizontal:
+                count = _tile_text(ocr, count_ink, digits + "()", count_value, digits=not horizontal, units=units,
+                                   observed_lengths=observed_lengths)
+            fill = _swatch_rgb(rgb, x, y, w, h, dark)
+            if grid_evidence is not None:
+                if fill is not None and (not horizontal or code_ink.size):
+                    grid_evidence.swatches.append(LegendSwatch(code, fill))
+                if code is not None and count is not None:
+                    initial_counts[code].add(int(count))
+            slots.append((row_number, column, (x, y, w, h), fill, code, count, observed_lengths))
+    if grid_evidence is not None:
+        grid_evidence.counts.update({code: values.pop() for code, values in initial_counts.items() if len(values) == 1})
+
+    duplicates = Counter(code for _, _, _, _, code, _, _ in slots if code is not None)
+    results = []
+    for row, column, (x, y, w, h), fill, code, count, observed_lengths in slots:
+        horizontal = w >= 3 * h
+        if code is None or duplicates[code] > 1 or count is None:
+            code_gray, count_gray = _tile_fields(gray, x, y, w, h, dark, retry=True)
+            if code is None or duplicates[code] > 1:
+                color_code = _corroborating_color(fill, palette_rgb)
+                reread = _retry_text(ocr, code_gray, letters, code_value, color_code=color_code)
+                if reread is None and dark:
+                    dx = max(3, round(w * 0.14))
+                    inner = gray[y + 1:y + round(h * 0.50), x + dx:x + w - dx]
+                    reread = _tile_text(ocr, _tile_ink(inner), letters + digits, code_value)
+                if reread is None and not dark and w < 1.8 * h:
+                    dx = max(3, round(w * 0.08))
+                    inner = gray[y + round(h * 0.29):y + round(h * 0.74), x + dx:x + w - dx]
+                    reread = _tile_text(ocr, _tile_ink(inner), letters + digits, code_value)
+                    if reread != color_code:
+                        reread = None
+                if reread is not None:
+                    code = reread
+            if count is None and code is not None:
+                tiny = not dark and w < 1.8 * h
+                count = _retry_text(ocr, count_gray, letters, count_value, count=True, parentheses=horizontal,
+                                    units=not dark and 1.8 * h < w < 3 * h, corroborate=tiny or horizontal)
+                if horizontal and count is not None:
+                    _, original_count = _horizontal_fields(gray, x, y, w, h)
+                    if count != _tile_text(ocr, original_count, digits + "()", count_value):
+                        count = None
+                if dark and count is None:
+                    count = _tile_text(ocr, _tile_ink(count_gray), digits, count_value, digits=True)
+                if count is not None and len(count) < max(observed_lengths, default=0):
+                    count = None
+        results.append((row, column, fill, code, count))
+
+    frequency = Counter(code for _, _, _, code, _ in results if code is not None)
+    counts = {}
+    for row, column, fill, code, count in results:
+        if frequency[code] > 1:
+            code = None
+        if code is not None and count is not None:
+            counts[code] = int(count)
+        elif unread is not None:
+            unread.append(UnreadLegendSlot(row, column, code))
+        if swatches is not None and fill is not None:
+            swatches.append(LegendSwatch(code, fill))
     if not counts:
         return "not_found", {}
     return ("available" if len(counts) == sum(map(len, rows)) else "partial"), counts
@@ -297,7 +528,11 @@ def _remove_swatch_boxes(crop: Image.Image) -> Image.Image:
 def read_legend(rgb: np.ndarray, x_lines: np.ndarray, y_lines: np.ndarray,
                 codes: set[str], *, require_ocr: bool = False,
                 legend_strip: np.ndarray | None = None,
-                swatches: list[LegendSwatch] | None = None) -> tuple[str, dict[str, int]]:
+                swatches: list[LegendSwatch] | None = None,
+                unread: list[UnreadLegendSlot] | None = None,
+                palette_rgb: dict[str, tuple[int, int, int]] | None = None,
+                grid_evidence: LegendGridEvidence | None = None) -> tuple[str, dict[str, int]]:
+    """Read verified pairs and optionally collect screenshot swatches and unread slots."""
     crops = _legend_crops(rgb, x_lines, y_lines) if legend_strip is None else _ocr_crop(legend_strip)
     if not crops and not require_ocr:
         return "not_found", {}
@@ -312,7 +547,8 @@ def read_legend(rgb: np.ndarray, x_lines: np.ndarray, y_lines: np.ndarray,
                 gray = np.asarray(Image.fromarray(legend_strip).convert("L"))
                 dark, rows = _tile_rows(gray, float(np.median(np.diff(y_lines))))
                 if rows:
-                    return _read_tiles(ocr, gray, rows, dark, codes, legend_strip, swatches)
+                    return _read_tiles(ocr, gray, rows, dark, codes, legend_strip, swatches, unread,
+                                       palette_rgb or {}, grid_evidence)
             for crop in crops:
                 clean = _remove_swatch_boxes(crop)
                 binary = clean.point(lambda value: 0 if value < 135 else 255)
@@ -335,6 +571,8 @@ def read_legend(rgb: np.ndarray, x_lines: np.ndarray, y_lines: np.ndarray,
         readings = entries[code].most_common(2)
         if len(readings) == 1 or readings[0][1] > readings[1][1]:
             counts[code] = readings[0][0]
+    if grid_evidence is not None:
+        grid_evidence.counts.update(counts)
     if len(counts) < len(entries):
         return "partial", counts
     return ("available" if counts else "not_found"), counts

@@ -49,6 +49,9 @@ _SCREENSHOTS = {
 _CLIPPED = {"8F86672E", "9E852D03"}
 _CELL_OCR_BASELINE = {"22E9526C": 13, "AB1DEDBA": 13, "E6DBD8F7": 36, "F0BF8FBD": 13,
                       "6062FC81": 21, "6F1E3810": 20}
+_LEGEND_OCR_BASELINE = {"22E9526C": 29, "AB1DEDBA": 29, "E6DBD8F7": 39, "F0BF8FBD": 23,
+                        "6062FC81": 27, "6F1E3810": 24}
+_LEGEND_BASELINE_COUNTS = {"22E9526C": 2, "AB1DEDBA": 18, "E6DBD8F7": 23, "F0BF8FBD": 14}
 
 
 def _post(port: int, photo: Path, repeat: int) -> tuple[int, dict, float, float]:
@@ -71,12 +74,45 @@ def _post(port: int, photo: Path, repeat: int) -> tuple[int, dict, float, float]
     return status, payload, median(elapsed), max(elapsed)
 
 
+def _check_legend_payload(payload, expected_slots):
+    """Check the serialized reconciliation and explicit unread-slot accounting."""
+    counts = payload["counts"]
+    legend = payload["legend"]
+    listed = legend["counts"]
+    unread = legend.get("unread_slots", [])
+    expected_stats = []
+    for code in sorted(counts.keys() | listed.keys() | {slot["code"] for slot in unread if slot["code"]}):
+        recognized, printed = counts.get(code, 0), listed.get(code)
+        expected_stats.append({"code": code, "recognized": recognized, "legend": printed,
+                               "delta": recognized - printed if printed is not None else None})
+    failures = []
+    if payload["color_stats"] != expected_stats:
+        failures.append("三栏应覆盖识别、已读及色号已知的未读图例")
+    inconsistent = [item["code"] for item in expected_stats if item["delta"] not in (None, 0)]
+    if legend["inconsistent_codes"] != inconsistent:
+        failures.append("对账差值与报警色号不一致")
+    missing = {item["code"]: item["legend"] for item in expected_stats if item["recognized"] == 0 and item["legend"]}
+    hints = {hint["code"]: hint["missing_count"] for hint in payload["missing_color_hints"]}
+    if missing != hints:
+        failures.append("整色漏检与补格提示不一致")
+    if expected_slots:
+        positions = {(slot["row"], slot["column"]) for slot in unread}
+        if (len(unread) + len(listed) != expected_slots or len(positions) != len(unread)
+                or any(min(position) < 1 for position in positions)
+                or any(slot["status"] != "not_found" or slot["code"] in listed for slot in unread)):
+            failures.append("图例槽位未完整标出已读项及 not_found")
+        status = "partial" if listed and unread else "available" if listed else "not_found"
+        if legend["status"] != status:
+            failures.append("图例状态与槽位读数不一致")
+    return failures
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--baseline-port", type=int, help="同时请求基线服务，比较完整网格和图例")
-    parser.add_argument("--baseline", choices=("visual", "cell-ocr"), default="visual",
-                        help="选择取色基线或 116/186 格内 OCR 基线")
+    parser.add_argument("--baseline", choices=("visual", "cell-ocr", "legend-ocr"), default="visual",
+                        help="选择取色、116/186 格内 OCR 或 171/186 图例 OCR 基线")
     parser.add_argument("--max-seconds", type=float, help="每张成功样本的 HTTP 延迟中位数上限")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--details", action="store_true", help="逐色打印识别数、OCR 数和差值")
@@ -111,10 +147,13 @@ def main() -> None:
             print(f"{prefix} 基线 {baseline_elapsed:.3f}s，HTTP 增量 {elapsed - baseline_elapsed:+.3f}s", flush=True)
             geometry = ("columns", "rows", "x_lines", "y_lines", "image_to_grid", "error")
             legend_fields = ("status", "counts")
+            legend_changed = any(payload.get("legend", {}).get(field) != baseline.get("legend", {}).get(field)
+                                 for field in legend_fields)
             if (status != baseline_status or any(payload.get(field) != baseline.get(field) for field in geometry)
-                    or any(payload.get("legend", {}).get(field) != baseline.get("legend", {}).get(field)
-                           for field in legend_fields)):
+                    or (args.baseline != "legend-ocr" and legend_changed)):
                 failures.append(f"{prefix} 网格或图例与基线不一致")
+            if args.baseline == "legend-ocr" and payload.get("codes") != baseline.get("codes"):
+                failures.append(f"{prefix} 完整格内色号矩阵与基线不一致")
         if status != 200:
             error = payload["error"]
             print(f"{prefix} {status} {elapsed:.3f}s {error['code']} · {error['message']}", flush=True)
@@ -151,8 +190,8 @@ def main() -> None:
         if (args.baseline_port is not None and baseline_status == 200
                 and (baseline.get("columns"), baseline.get("rows")) == size):
             before = sum(baseline["codes"][row - 1][col - 1] == code for row, col, code in truth)
-        if args.baseline == "cell-ocr":
-            expected_before = _CELL_OCR_BASELINE[prefix]
+        if args.baseline in ("cell-ocr", "legend-ocr"):
+            expected_before = (_LEGEND_OCR_BASELINE if args.baseline == "legend-ocr" else _CELL_OCR_BASELINE)[prefix]
             if before is not None and before != expected_before:
                 failures.append(f"{prefix} 实测基线 {before} 格，应为 {expected_before} 格")
             before = expected_before if before is None else before
@@ -169,6 +208,8 @@ def main() -> None:
                   f"{ocr['batches']} 批，采用 {ocr['accepted']} 格，冲突 {ocr['conflicts']} 格", flush=True)
         expected = dict(pair.split(":") for pair in printed.split())
         actual = payload["legend"]["counts"]
+        if args.baseline == "legend-ocr":
+            failures.extend(f"{prefix} {failure}" for failure in _check_legend_payload(payload, len(expected)))
         if expected:
             correct = [code for code, count in actual.items() if str(count) == expected.get(code)]
             legend_hits += len(correct)
@@ -177,6 +218,17 @@ def main() -> None:
             wrong = actual.keys() - set(correct)
             print(f"  图例正确 {len(correct)}/{len(expected)}，返回 {len(actual)}，"
                   f"not_found {' '.join(sorted(missing)) or '—'}，误读 {' '.join(sorted(wrong)) or '—'}", flush=True)
+            if args.baseline == "legend-ocr":
+                expected_count = _LEGEND_BASELINE_COUNTS[prefix]
+                if args.baseline_port is not None:
+                    before_legend = baseline["legend"]["counts"]
+                    if len(before_legend) != expected_count or any(str(count) != expected.get(code)
+                                                                   for code, count in before_legend.items()):
+                        failures.append(f"{prefix} 图例基线应为 {expected_count} 项正确读数")
+                    if before_legend.keys() - actual.keys():
+                        failures.append(f"{prefix} 图例退步，丢失基线色号 {sorted(before_legend.keys() - actual.keys())}")
+                if wrong or len(correct) < expected_count:
+                    failures.append(f"{prefix} 图例出现误读 {sorted(wrong)}，或低于基线 {expected_count} 项")
         if args.details:
             stats = {item["code"]: item for item in payload["color_stats"]}
             for code in sorted(stats.keys() | expected.keys()):
@@ -195,7 +247,7 @@ def main() -> None:
     for label, (hit, count) in (*by_type.items(), ("合计", total), ("图例", (legend_hits, legend_total))):
         if count:
             print(f"{label} {hit}/{count} ({hit / count:.2%})")
-    if args.baseline_port is not None or args.baseline == "cell-ocr":
+    if args.baseline_port is not None or args.baseline in ("cell-ocr", "legend-ocr"):
         for label, before in (*baseline_hits.items(), ("合计", sum(baseline_hits.values()))):
             hit, count = total if label == "合计" else by_type[label]
             if count:
@@ -208,6 +260,8 @@ def main() -> None:
             failures.append("逐格色号命中率未达到取色基线比较要求")
     if args.baseline == "cell-ocr" and (total[1] != 186 or legend_total != 96 or legend_hits < 57):
         failures.append(f"同抽样需 186 格及 96 项图例，且图例至少命中 57 项。实际 {total[1]} 格和 {legend_hits}/{legend_total}")
+    if args.baseline == "legend-ocr" and (total[1] != 186 or legend_total != 96 or legend_hits <= 57):
+        failures.append(f"同抽样需 186 格及 96 项图例，且图例须提升。实际 {total[1]} 格和 {legend_hits}/{legend_total}")
     if failures:
         parser.exit(1, "回归失败\n" + "\n".join(failures) + "\n")
 
