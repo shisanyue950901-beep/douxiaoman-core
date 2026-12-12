@@ -47,9 +47,11 @@ _SCREENSHOTS = {
     ),
 }
 _CLIPPED = {"8F86672E", "9E852D03"}
+_CELL_OCR_BASELINE = {"22E9526C": 13, "AB1DEDBA": 13, "E6DBD8F7": 36, "F0BF8FBD": 13,
+                      "6062FC81": 21, "6F1E3810": 20}
 
 
-def _post(port: int, photo: Path, repeat: int) -> tuple[int, dict, float]:
+def _post(port: int, photo: Path, repeat: int) -> tuple[int, dict, float, float]:
     request = Request(f"http://127.0.0.1:{port}/core/recognize", photo.read_bytes(),
                       {"Content-Type": "image/jpeg"})
     elapsed = []
@@ -66,13 +68,16 @@ def _post(port: int, photo: Path, repeat: int) -> tuple[int, dict, float]:
         if previous is not None and (status, payload) != previous:
             raise ValueError(f"{photo.name} 重复请求返回不一致")
         previous = status, payload
-    return status, payload, median(elapsed)
+    return status, payload, median(elapsed), max(elapsed)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--baseline-port", type=int, help="同时对比关闭格内 OCR 的服务")
+    parser.add_argument("--baseline-port", type=int, help="同时请求基线服务，比较完整网格和图例")
+    parser.add_argument("--baseline", choices=("visual", "cell-ocr"), default="visual",
+                        help="选择取色基线或 116/186 格内 OCR 基线")
+    parser.add_argument("--max-seconds", type=float, help="每张成功样本的 HTTP 延迟中位数上限")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--details", action="store_true", help="逐色打印识别数、OCR 数和差值")
     args = parser.parse_args()
@@ -80,12 +85,17 @@ def main() -> None:
         parser.error("--repeat 需要正整数")
     if args.baseline_port == args.port:
         parser.error("--baseline-port 需要与 --port 不同")
+    if args.max_seconds is not None and not 0 < args.max_seconds < float("inf"):
+        parser.error("--max-seconds 需要为有限正数")
 
     samples = Path(__file__).resolve().parent.parent / "docs" / "真实样本"
     failures = []
     by_type = {"截图": [0, 0], "拍屏": [0, 0]}
     baseline_hits = {"截图": 0, "拍屏": 0}
     legend_hits = legend_total = 0
+    timings, baseline_timings = {}, {}
+    slowest_success = 0.0
+    successful = set()
     for prefix in sorted(_SCREENSHOTS.keys() | _SAMPLES.keys() | _CLIPPED):
         matches = list(samples.glob(f"{prefix}-*.jpg"))
         if len(matches) != 1:
@@ -93,8 +103,10 @@ def main() -> None:
             continue
         photo, = matches
         if args.baseline_port is not None:
-            baseline_status, baseline, baseline_elapsed = _post(args.baseline_port, photo, args.repeat)
-        status, payload, elapsed = _post(args.port, photo, args.repeat)
+            baseline_status, baseline, baseline_elapsed, _ = _post(args.baseline_port, photo, args.repeat)
+            baseline_timings[prefix] = baseline_elapsed
+        status, payload, elapsed, slowest = _post(args.port, photo, args.repeat)
+        timings[prefix] = elapsed
         if args.baseline_port is not None:
             print(f"{prefix} 基线 {baseline_elapsed:.3f}s，HTTP 增量 {elapsed - baseline_elapsed:+.3f}s", flush=True)
             geometry = ("columns", "rows", "x_lines", "y_lines", "image_to_grid", "error")
@@ -123,6 +135,10 @@ def main() -> None:
         else:
             failures.append(f"{prefix} 为缺边拍屏，应返回 422 grid_detection_failed")
             continue
+        successful.add(prefix)
+        slowest_success = max(slowest_success, slowest)
+        if args.max_seconds is not None and elapsed > args.max_seconds:
+            failures.append(f"{prefix} HTTP 中位数 {elapsed:.3f}s 超过 {args.max_seconds:g}s")
         if (width, height) != size:
             failures.append(f"{prefix} 网格尺寸应为 {size[0]}×{size[1]}，实际 {width}×{height}")
             continue
@@ -131,9 +147,19 @@ def main() -> None:
         hit = sum(payload["codes"][row - 1][col - 1] == code for row, col, code in truth)
         by_type[kind][0] += hit
         by_type[kind][1] += len(truth)
-        comparison = ""
-        if args.baseline_port is not None and baseline_status == 200:
+        before = None
+        if (args.baseline_port is not None and baseline_status == 200
+                and (baseline.get("columns"), baseline.get("rows")) == size):
             before = sum(baseline["codes"][row - 1][col - 1] == code for row, col, code in truth)
+        if args.baseline == "cell-ocr":
+            expected_before = _CELL_OCR_BASELINE[prefix]
+            if before is not None and before != expected_before:
+                failures.append(f"{prefix} 实测基线 {before} 格，应为 {expected_before} 格")
+            before = expected_before if before is None else before
+            if hit < expected_before:
+                failures.append(f"{prefix} 命中 {hit} 格，低于基线 {expected_before} 格")
+        comparison = ""
+        if before is not None:
             baseline_hits[kind] += before
             comparison = f"（基线 {before}/{len(truth)}）"
         print(f"  印刷色号 {hit}/{len(truth)} ({hit / len(truth):.2%}){comparison}", flush=True)
@@ -159,19 +185,31 @@ def main() -> None:
                 delta = item["delta"] if item["delta"] is not None else "—"
                 print(f"  {code:4s} {item['recognized']:4d} {str(legend):>9s} {delta}", flush=True)
 
-    if failures:
-        parser.exit(1, "回归失败\n" + "\n".join(failures) + "\n")
+    if timings and successful:
+        print(f"HTTP 成功图中位数 {median(timings[prefix] for prefix in successful):.3f}s，"
+              f"全部 {len(timings)} 张中位数 {median(timings.values()):.3f}s，成功请求最大 {slowest_success:.3f}s")
+        if baseline_timings:
+            print(f"HTTP 基线成功图中位数 {median(baseline_timings[prefix] for prefix in successful):.3f}s，"
+                  f"全部 {len(baseline_timings)} 张中位数 {median(baseline_timings.values()):.3f}s")
     total = [sum(counts) for counts in zip(*by_type.values())]
     for label, (hit, count) in (*by_type.items(), ("合计", total), ("图例", (legend_hits, legend_total))):
-        print(f"{label} {hit}/{count} ({hit / count:.2%})")
-    if args.baseline_port is not None:
+        if count:
+            print(f"{label} {hit}/{count} ({hit / count:.2%})")
+    if args.baseline_port is not None or args.baseline == "cell-ocr":
         for label, before in (*baseline_hits.items(), ("合计", sum(baseline_hits.values()))):
             hit, count = total if label == "合计" else by_type[label]
-            print(f"{label} 基线 {before}/{count} ({before / count:.2%})，变化 {(hit - before) / count * 100:+.2f} 个百分点")
+            if count:
+                print(f"{label} 基线 {before}/{count} ({before / count:.2%})，"
+                      f"变化 {(hit - before) / count * 100:+.2f} 个百分点")
+    if args.baseline == "visual" and args.baseline_port is not None:
         if baseline_hits != {"截图": 42, "拍屏": 6}:
-            parser.exit(1, "回归失败：基线应复现截图 42/127、拍屏 6/59\n")
+            failures.append("基线应复现截图 42/127、拍屏 6/59")
         if any(by_type[kind][0] < baseline_hits[kind] for kind in baseline_hits) or total[0] <= sum(baseline_hits.values()):
-            parser.exit(1, "回归失败：逐格色号命中率未达到基线比较要求\n")
+            failures.append("逐格色号命中率未达到取色基线比较要求")
+    if args.baseline == "cell-ocr" and (total[1] != 186 or legend_total != 96 or legend_hits < 57):
+        failures.append(f"同抽样需 186 格及 96 项图例，且图例至少命中 57 项。实际 {total[1]} 格和 {legend_hits}/{legend_total}")
+    if failures:
+        parser.exit(1, "回归失败\n" + "\n".join(failures) + "\n")
 
 
 if __name__ == "__main__":

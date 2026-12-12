@@ -15,6 +15,12 @@ class Legend:
     inconsistent_codes: list[str]
 
 
+@dataclass(frozen=True)
+class LegendSwatch:
+    code: str | None
+    rgb: tuple[int, int, int]
+
+
 class OCRUnavailableError(RuntimeError):
     """无法使用 Tesseract 或英文模型。"""
 
@@ -204,7 +210,8 @@ def _tile_text(ocr, ink: np.ndarray, characters: str, normalize, *, digits: bool
 
 
 def _read_tiles(ocr, gray: np.ndarray, rows: list[list[tuple[int, int, int, int]]],
-                dark: bool, codes: set[str]) -> tuple[str, dict[str, int]]:
+                dark: bool, codes: set[str], rgb: np.ndarray,
+                swatches: list[LegendSwatch] | None) -> tuple[str, dict[str, int]]:
     letters = "".join(sorted({char.upper() for code in codes for char in code if char.isascii() and char.isalpha()}))
     digits = "0123456789"
     lookup = {code.upper(): code for code in codes}
@@ -248,6 +255,14 @@ def _read_tiles(ocr, gray: np.ndarray, rows: list[list[tuple[int, int, int, int]
                 code_ink = _tile_ink(gray[start:y + split - 1, x + dx:x + w - dx])
                 count_ink = _tile_ink(gray[y + split:after, x + dx:x + w - dx])
             code = _tile_text(ocr, code_ink, letters + digits, code_value)
+            if swatches is not None:
+                # The lower half of a dark-theme tile contains the count on a different fill.
+                top, bottom = y + round(0.13 * h), y + round((0.48 if dark else 0.85) * h)
+                left, right = max(0, x + round(0.11 * w)), x + round(0.89 * w)
+                fill = rgb[top:bottom, left:right]
+                if fill.size:
+                    rgb_fill = tuple(np.rint(np.median(fill, axis=(0, 1))).astype(int).tolist())
+                    swatches.append(LegendSwatch(code, rgb_fill))
             if code is None:
                 continue
             count = _tile_text(ocr, count_ink, digits + "()", count_value, digits=w < 3 * h,
@@ -281,7 +296,8 @@ def _remove_swatch_boxes(crop: Image.Image) -> Image.Image:
 
 def read_legend(rgb: np.ndarray, x_lines: np.ndarray, y_lines: np.ndarray,
                 codes: set[str], *, require_ocr: bool = False,
-                legend_strip: np.ndarray | None = None) -> tuple[str, dict[str, int]]:
+                legend_strip: np.ndarray | None = None,
+                swatches: list[LegendSwatch] | None = None) -> tuple[str, dict[str, int]]:
     crops = _legend_crops(rgb, x_lines, y_lines) if legend_strip is None else _ocr_crop(legend_strip)
     if not crops and not require_ocr:
         return "not_found", {}
@@ -296,7 +312,7 @@ def read_legend(rgb: np.ndarray, x_lines: np.ndarray, y_lines: np.ndarray,
                 gray = np.asarray(Image.fromarray(legend_strip).convert("L"))
                 dark, rows = _tile_rows(gray, float(np.median(np.diff(y_lines))))
                 if rows:
-                    return _read_tiles(ocr, gray, rows, dark, codes)
+                    return _read_tiles(ocr, gray, rows, dark, codes, legend_strip, swatches)
             for crop in crops:
                 clean = _remove_swatch_boxes(crop)
                 binary = clean.point(lambda value: 0 if value < 135 else 255)

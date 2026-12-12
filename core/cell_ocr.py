@@ -1,6 +1,6 @@
 """Read printed palette codes from individual cells on a verified grid."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 import re
 
@@ -20,42 +20,23 @@ class CellOCR:
     conflicts: int = 0
 
 
+@dataclass
+class _Label:
+    cells: list[int]
+    patch: np.ndarray
+    ink: np.ndarray
+    swatch: str | None
+    visual: str | None = None
+
+
 _CODE = re.compile(r"[A-Z][0-9]{1,3}")
 _PREFIX_ALIASES = str.maketrans("0685", "OGBS")
 _DIGIT_ALIASES = str.maketrans("ILOSZBG", "1105286")
-_TILE_WIDTH, _TILE_HEIGHT = 113, 58
-_BATCH_COLUMNS, _BATCH_ROWS = 8, 12
+_TILE_WIDTH, _TILE_HEIGHT = 103, 50
+_BATCH_COLUMNS, _BATCH_ROWS = 12, 12
 _BATCH_SIZE = _BATCH_COLUMNS * _BATCH_ROWS
-_GLYPH_HEIGHT = 30
-_FEATURE_SIZE = (24, 16)
-
-
-def _normalized_ink(cv, image):
-    """Return dark-on-light OCR input as an ink intensity mask, for either ink polarity."""
-    if min(image.shape) < 3:
-        return None
-    histogram = np.bincount(image.ravel(), minlength=256).cumsum()
-    low, middle, high = histogram.searchsorted(np.array([0.11, 0.50, 0.89]) * image.size)
-    contrast = max(middle - low, high - middle)
-    if contrast < 9:
-        return None
-    sign = 1 if high - middle > middle - low else -1
-    delta = np.clip((image.astype(np.int16) - middle) * (sign * 3), 0, 255).astype(np.uint8)
-    ink = cv.resize(delta, None, fx=3, fy=3, interpolation=cv.INTER_CUBIC)
-    mask = (ink > max(9, 0.9 * contrast)).astype(np.uint8)
-    _, _, stats, _ = cv.connectedComponentsWithStats(mask)
-    h, w = ink.shape
-    glyphs = [(x, y, x + dx, y + dy) for x, y, dx, dy, area in stats[1:]
-              if 0.23 * h <= dy < 0.98 * h and dx >= 2 and area >= 7 and 0.2 * h < y + 0.5 * dy < 0.8 * h]
-    if not glyphs:
-        return None
-    left, top, right, bottom = (min(g[0] for g in glyphs), min(g[1] for g in glyphs),
-                                max(g[2] for g in glyphs), max(g[3] for g in glyphs))
-    if not 0.55 <= (right - left) / (bottom - top) <= 3.1 or right - left < 0.20 * w:
-        return None
-    crop = ink[top:bottom, left:right]
-    depth = max(4.8 * contrast, 0.7 * crop.max())
-    return np.minimum(crop * (255 / depth), 255).astype(np.uint8)
+_PATCH_WIDTH, _PATCH_HEIGHT = 40, 32
+_PATCH_BATCH = 512
 
 
 def _ocr_plane(cv, rgb, pixels, x_lines, y_lines, transform):
@@ -72,12 +53,6 @@ def _ocr_plane(cv, rgb, pixels, x_lines, y_lines, transform):
     return gray, scale * (x_lines - left), scale * (y_lines - top)
 
 
-def _crop_bounds(lines, inset):
-    start, end = lines[:-1], lines[1:]
-    pad = inset * (end - start)
-    return np.rint(np.column_stack((start + pad, end - pad))).astype(int)
-
-
 def _background_colors(pixels, x_lines, y_lines):
     # The visual match can sample text in a small cell. Group labels using
     # the background near the four corners instead.
@@ -90,59 +65,151 @@ def _background_colors(pixels, x_lines, y_lines):
     return np.median(pixels[ys[:, None, :, None], xs[None, :, None, :]], axis=(2, 3))
 
 
-def _group_cells(cv, gray, x_lines, y_lines, backgrounds, eligible):
-    """Group repeated labels only when the shapes, aspect ratios and RGB all agree."""
-    xs, ys = _crop_bounds(x_lines, 0.055), _crop_bounds(y_lines, 0.18)
-    groups, exemplars = [], []
-    limit = int(np.count_nonzero(eligible))
-    features = np.empty((limit, np.prod(_FEATURE_SIZE)), dtype=np.float32)
-    aspects = np.empty(limit, dtype=np.float32)
-    colors = np.empty((limit, 3), dtype=np.float32)
-    for row, column in np.argwhere(eligible):
-        y0, y1 = ys[row]
-        x0, x1 = xs[column]
-        ink = _normalized_ink(cv, gray[max(y0, 0):y1, max(x0, 0):x1])
-        if ink is None:
-            continue
-        feature = cv.resize(ink, _FEATURE_SIZE, interpolation=cv.INTER_AREA).ravel().astype(np.float32)
-        feature -= feature.mean()
-        norm = np.linalg.norm(feature)
-        if norm == 0:
-            continue
-        feature /= norm
-        aspect = ink.shape[1] / ink.shape[0]
-        color = backgrounds[row, column]
+def _cell_patches(cv, gray, x_lines, y_lines, positions):
+    """Sample the same subpixel coordinates inside each cell before aligning its text."""
+    def axis(lines, count, margin):
+        steps = np.linspace(margin, 1 - margin, count, dtype=np.float32)
+        return (lines[:-1, None] + steps * np.diff(lines)[:, None]).astype(np.float32)
+
+    x = axis(x_lines, _PATCH_WIDTH, 0.04)
+    y = axis(y_lines, _PATCH_HEIGHT, 0.12)
+    rows, columns = np.divmod(positions, len(x))
+    shape = (len(positions), _PATCH_HEIGHT, _PATCH_WIDTH)
+    x_map = np.broadcast_to(x[columns, None, :], shape).reshape(-1, _PATCH_WIDTH)
+    y_map = np.broadcast_to(y[rows, :, None], shape).reshape(-1, _PATCH_WIDTH)
+    return cv.remap(gray, x_map, y_map, cv.INTER_CUBIC, borderMode=cv.BORDER_REPLICATE).reshape(shape)
+
+
+def _cell_features(cv, gray, x_lines, y_lines, eligible):
+    features = np.zeros((eligible.size, 128), np.float32)
+    contrast = np.zeros(eligible.size, np.float32)
+    positions = np.flatnonzero(eligible)
+    for start in range(0, len(positions), _PATCH_BATCH):
+        batch = positions[start:start + _PATCH_BATCH]
+        patches = _cell_patches(cv, gray, x_lines, y_lines, batch)
+        border = np.concatenate((patches[:, 3:9, 5:35], patches[:, 23:29, 5:35]), axis=1)
+        background = np.median(border, axis=(1, 2)).astype(np.float32)
+        delta = patches[:, 8:24, 4:36] - background[:, None, None]
+        low, high = np.percentile(delta, (8, 92), axis=(1, 2))
+        contrast[batch] = np.maximum(-low, high)
+        polarity = np.where(high > -low, np.float32(1), np.float32(-1))
+        ink = np.maximum(0, delta * polarity[:, None, None])
+        small = ink.reshape(-1, 8, 2, 16, 2).mean(axis=(2, 4)).reshape(-1, 128)
+        small -= small.mean(axis=1, keepdims=True)
+        features[batch] = small / np.maximum(1, np.linalg.norm(small, axis=1, keepdims=True))
+    return features, contrast
+
+
+def _same_color_components(colors, features, eligible, color_limit, shape_limit):
+    """Join four-neighbors only with evidence for both the same fill and the same label."""
+    grid = np.arange(eligible.size).reshape(eligible.shape)
+    parent = list(range(eligible.size))
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for first, second in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
+        near = np.max(np.abs(colors[first] - colors[second]), axis=-1) <= color_limit
+        alike = np.einsum("ijk,ijk->ij", features[first], features[second]) >= shape_limit
+        linked = eligible[first] & eligible[second] & near & alike
+        for left, right in zip(grid[first][linked].tolist(), grid[second][linked].tolist()):
+            parent[root(left)] = root(right)
+    groups = defaultdict(list)
+    for index in grid[eligible].tolist():
+        groups[root(index)].append(index)
+    return groups.values()
+
+
+def _group_cells(cv, gray, x_lines, y_lines, backgrounds, eligible, screenshot):
+    features, contrast = _cell_features(cv, gray, x_lines, y_lines, eligible)
+    active = (contrast >= 4).reshape(eligible.shape) & eligible
+    components = _same_color_components(backgrounds, features.reshape(*eligible.shape, -1), active,
+                                        4.5 if screenshot else 9, 0.55 if screenshot else 0.65)
+    colors = backgrounds.reshape(-1, 3)
+    ordered = sorted(components, key=len, reverse=True)
+    prototypes = np.empty((len(ordered), features.shape[1]), dtype=np.float32)
+    fills = np.empty((len(ordered), 3), dtype=np.float32)
+    color_limit, shape_limit = (8, 0.77) if screenshot else (14, 0.81)
+    groups = []
+    for component in ordered:
+        if len(component) == 1:
+            feature, color = features[component[0]], colors[component[0]]
+        else:
+            feature = features[component].mean(axis=0)
+            feature /= max(np.linalg.norm(feature), 0.001)
+            color = np.median(colors[component], axis=0)
         size = len(groups)
-        near = np.flatnonzero((np.abs(aspects[:size] - aspect) < 0.30)
-                              & np.all(np.abs(colors[:size] - color) < 23, axis=1))
+        near = np.flatnonzero(np.max(np.abs(fills[:size] - color), axis=1) < color_limit)
         if near.size:
-            likeness = np.einsum("ij,j->i", features[near], feature)
-            best = int(np.argmax(likeness))
-            if likeness[best] >= 0.84:
-                group = near[best]
-                groups[group].append((row, column))
-                if len(exemplars[group]) < 12:
-                    exemplars[group].append(ink)
+            resemblance = prototypes[near] @ feature
+            best = np.argmax(resemblance)
+            if resemblance[best] >= shape_limit:
+                groups[near[best]].extend(component)
                 continue
-        features[size], aspects[size], colors[size] = feature, aspect, color
-        groups.append([(row, column)])
-        exemplars.append([ink])
-
-    representatives = []
-    for inks in exemplars:
-        width = round(_GLYPH_HEIGHT * np.median([ink.shape[1] / ink.shape[0] for ink in inks]))
-        aligned = [cv.resize(ink, (width, _GLYPH_HEIGHT), interpolation=cv.INTER_CUBIC) for ink in inks]
-        representatives.append(np.median(aligned, axis=0).astype(np.uint8))
-    return groups, representatives
+        groups.append(component)
+        prototypes[size], fills[size] = feature, color
+    return groups, features, contrast
 
 
-def _make_tiles(cv, representatives, *, binary):
-    for ink in representatives:
-        if binary:
-            _, ink = cv.threshold(ink, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU)
-            width = min(_TILE_WIDTH - 20, round(1.10 * ink.shape[1]))
-            ink = cv.resize(ink, (width, _GLYPH_HEIGHT), interpolation=cv.INTER_LINEAR)
-        yield 255 - ink
+def _representative(cv, gray, x_lines, y_lines, cells, features):
+    glyphs = features[cells]
+    center = glyphs.mean(axis=0)
+    chosen = np.argsort(-(glyphs @ center), kind="stable")[:17]
+    patches = _cell_patches(cv, gray, x_lines, y_lines, np.asarray(cells)[chosen])
+    # Repeated labels at different pixel phases give a cleaner high-resolution estimate.
+    return np.median(patches, axis=0).astype(np.float32)
+
+
+def _enhanced_ink(cv, patch, *, height=28, binary=False):
+    patch = patch[6:26, 2:38]
+    background = np.median(np.concatenate((patch[:3].ravel(), patch[-3:].ravel())))
+    delta = patch - background
+    low, high = np.percentile(delta, (8, 92))
+    contrast = max(-low, high)
+    if contrast < 4:
+        return None
+    ink = np.maximum(0, delta if high > -low else -delta)
+    ink = np.minimum(255, ink * min(7, 170 / contrast)).astype(np.uint8)
+    _, mask = cv.threshold(ink, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU)
+    _, _, stats, _ = cv.connectedComponentsWithStats(mask)
+    crop_height = ink.shape[0]
+    glyphs = [(x, y, x + w, y + h) for x, y, w, h, area in stats[1:]
+              if 0.30 * crop_height <= h <= 0.95 * crop_height and area >= 7
+              and 0.20 * crop_height < y + 0.5 * h < 0.80 * crop_height]
+    if not glyphs:
+        return None
+    left, top = np.min(glyphs, axis=0)[:2]
+    right, bottom = np.max(glyphs, axis=0)[2:]
+    if right - left < max(6, 0.50 * (bottom - top)):
+        return None
+    ink = ink[top:bottom, left:right]
+    width = min(_TILE_WIDTH - 20, round(height * ink.shape[1] / ink.shape[0] * (1.13 if binary else 1)))
+    ink = cv.resize(ink, (width, height), interpolation=cv.INTER_CUBIC)
+    if binary:
+        return cv.threshold(ink, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU)[1]
+    return cv.addWeighted(ink, 1.65, cv.GaussianBlur(ink, (0, 0), 1.0), -0.65, 0)
+
+
+def _legend_matches(backgrounds, swatches, known_codes):
+    """Match to a unique nearby printed fill, including unknown swatches as competitors."""
+    if len(swatches) < 2:
+        return {}
+    frequency = Counter(swatch.code for swatch in swatches)
+    fills = np.asarray([swatch.rgb for swatch in swatches])
+    matches = {}
+    for start in range(0, len(backgrounds), 512):
+        batch = backgrounds[start:start + 512]
+        distances = np.linalg.norm(batch[:, None, :] - fills, axis=2)
+        closest = np.argsort(distances, axis=1, kind="stable")[:, :2]
+        first, second = np.take_along_axis(distances, closest, axis=1).T
+        for index in np.flatnonzero((first <= 12) & (second >= first + 6) & (first <= 0.60 * second)):
+            code = swatches[closest[index, 0]].code
+            if code in known_codes and frequency[code] == 1:
+                matches[start + index] = code
+    return matches
 
 
 def _separate_glyphs(cv, ink):
@@ -159,7 +226,7 @@ def _separate_glyphs(cv, ink):
     return [255 - ink[:, left:right] for left, right in spans]
 
 
-def _read_batch(ocr, tiles):
+def _read_batch(ocr, tiles, *, glyphs=False):
     from tesserocr import RIL, iterate_level
 
     cols = min(_BATCH_COLUMNS, len(tiles))
@@ -191,7 +258,9 @@ def _read_batch(ocr, tiles):
             continue
         value = word.GetUTF8Text(RIL.WORD)
         if value:
-            words[slot].append((x0, x1, value.strip(), word.Confidence(RIL.WORD)))
+            value = value.strip()
+            level = RIL.SYMBOL if glyphs and len(value) == 1 else RIL.WORD
+            words[slot].append((x0, x1, value, word.Confidence(level)))
     readings = {}
     for slot, group in words.items():
         group.sort()
@@ -204,9 +273,9 @@ def _read_batch(ocr, tiles):
     return readings
 
 
-def _read_tiles(ocr, tiles):
+def _read_tiles(ocr, tiles, *, glyphs=False):
     for start in range(0, len(tiles), _BATCH_SIZE):
-        for index, word in _read_batch(ocr, tiles[start:start + _BATCH_SIZE]).items():
+        for index, word in _read_batch(ocr, tiles[start:start + _BATCH_SIZE], glyphs=glyphs).items():
             yield start + index, word
 
 
@@ -214,22 +283,25 @@ def _batch_count(tiles):
     return (len(tiles) + _BATCH_SIZE - 1) // _BATCH_SIZE
 
 
-def _normalize_reading(text, score, codes):
+def _normalize_reading(text, score, codes, context=frozenset()):
     if text in codes:
         return text, score, True
     if not 2 <= len(text) <= 4:
         return None
-    normalized = text[0].translate(_PREFIX_ALIASES) + text[1:].translate(_DIGIT_ALIASES)
+    digits = text[1:].translate(_DIGIT_ALIASES)
+    prefixes = {"6": "GB", "0": "OG", "O": "OG", "4": "A"}.get(text[0], "")
+    contextual = [prefix + digits for prefix in prefixes if prefix + digits in context]
+    normalized = contextual[0] if len(contextual) == 1 else text[0].translate(_PREFIX_ALIASES) + digits
     if normalized in codes:
         edits = sum(one != other for one, other in zip(text, normalized))
         return normalized, score - 10 * edits, False
     return None
 
 
-def _trusted_reading(readings, codes):
+def _trusted_reading(readings, codes, context=frozenset()):
     votes = defaultdict(list)
     for text, score in readings:
-        match = _normalize_reading(text, score, codes)
+        match = _normalize_reading(text, score, codes, context)
         if match:
             code, score, exact = match
             votes[code].append((score, exact))
@@ -248,25 +320,70 @@ def _trusted_reading(readings, codes):
     return None
 
 
-def _read_separate_glyphs(cv, ocr, groups, representatives, votes, codes):
+def _reading_context(readings, codes, label):
+    context = {code.upper() for code in (label.swatch, label.visual) if code is not None}
+    context.update(text for text, _ in readings if text in codes)
+    return context
+
+
+def _component_reading(readings, codes, label, legend_counts, *, allow_swatch=False):
+    context = _reading_context(readings, codes, label)
+    trusted = _trusted_reading(readings, codes, context)
+    size = len(label.cells)
+    if trusted is not None or size < 3:
+        return trusted
+    evidence = defaultdict(list)
+    for text, score in readings:
+        match = _normalize_reading(text, score, codes, context)
+        if match is not None:
+            code, confidence, exact = match
+            evidence[code].append((confidence, exact))
+    preferred_key = label.swatch.upper() if label.swatch is not None else None
+    count = legend_counts.get(label.swatch, 0)
+    if preferred_key in evidence or (allow_swatch and 6 <= size <= count):
+        # A separately read, well-separated swatch can corroborate a weak label.
+        if all(max(scores)[0] < 58 for code, scores in evidence.items() if code != preferred_key):
+            return label.swatch
+    visual_key = label.visual.upper() if label.visual is not None else None
+    visual_scores = evidence.get(visual_key, ())
+    if visual_scores and (max(visual_scores)[0] >= 64
+                          or sum(exact for _, exact in visual_scores) >= 2):
+        if all(max(scores)[0] < 58 for code, scores in evidence.items() if code != visual_key):
+            return label.visual
+    if not evidence:
+        return None
+    ranked = sorted(evidence, key=lambda code: (max(evidence[code]), codes[code] in legend_counts), reverse=True)
+    first = ranked[0]
+    scores = evidence[first]
+    confidence, _ = max(scores)
+    runner_up = max((max(evidence[code])[0] for code in ranked[1:]), default=-1)
+    repeated = len(scores) >= 2 and (any(exact for _, exact in scores) or min(scores)[0] >= 62)
+    if (repeated and confidence >= 62 and confidence - runner_up >= 16
+            and (runner_up < 48 or codes[first] in legend_counts)):
+        return codes[first]
+    return None
+
+
+def _read_separate_glyphs(cv, ocr, labels, codes, resolved):
     from tesserocr import PSM
 
     letters, digits, splits = [], [], []
-    for index, (group, ink) in enumerate(zip(groups, representatives, strict=True)):
-        if len(group) < 3 or _trusted_reading(votes[index], codes) is not None:
+    for index, label in enumerate(labels):
+        if len(label.cells) < 3 or index in resolved:
             continue
-        glyphs = _separate_glyphs(cv, ink)
+        glyphs = _separate_glyphs(cv, label.ink)
         if glyphs:
             splits.append((index, len(digits), len(glyphs) - 1))
             letters.append(glyphs[0])
             digits.extend(glyphs[1:])
     if not splits:
-        return 0
+        return {}, 0
     ocr.SetPageSegMode(PSM.SINGLE_BLOCK)
     ocr.SetVariable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZ ")
-    prefixes = dict(_read_tiles(ocr, letters))
+    prefixes = dict(_read_tiles(ocr, letters, glyphs=True))
     ocr.SetVariable("tessedit_char_whitelist", "0123456789 ")
-    numerals = dict(_read_tiles(ocr, digits))
+    numerals = dict(_read_tiles(ocr, digits, glyphs=True))
+    results = {}
     for slot, (index, start, count) in enumerate(splits):
         if slot not in prefixes or any(digit not in numerals for digit in range(start, start + count)):
             continue
@@ -275,11 +392,78 @@ def _read_separate_glyphs(cv, ocr, groups, representatives, votes, codes):
             continue
         code = "".join(character for character, _ in glyphs)
         if code in codes:
-            votes[index].append((code, min(score for _, score in glyphs)))
-    return _batch_count(letters) + _batch_count(digits)
+            results[index] = (code, min(score for _, score in glyphs))
+    return results, _batch_count(letters) + _batch_count(digits)
 
 
-def read_cell_codes(rgb, pixels, x_lines, y_lines, transform, eligible, palette_codes, *, require_ocr=False):
+def _retry_small_labels(cv, ocr, labels, votes, resolved):
+    from tesserocr import PSM
+
+    # Give common weak labels one larger pass. Keep retries bounded when the grid is poor.
+    pending = sorted((index for index, label in enumerate(labels) if index not in resolved and len(label.cells) >= 6),
+                     key=lambda index: -len(labels[index].cells))[:32]
+    tiles, indices = [], []
+    for index in pending:
+        ink = _enhanced_ink(cv, labels[index].patch, height=36)
+        if ink is not None:
+            tiles.append(255 - ink)
+            indices.append(index)
+    ocr.SetPageSegMode(PSM.SPARSE_TEXT)
+    for index, reading in _read_tiles(ocr, tiles):
+        votes[indices[index]].append(reading)
+    return _batch_count(tiles)
+
+
+def _read_labels(cv, gray, x_lines, y_lines, backgrounds, eligible, screenshot, lookup, swatches, palette):
+    components, features, contrast = _group_cells(cv, gray, x_lines, y_lines, backgrounds, eligible, screenshot)
+    flat_backgrounds = backgrounds.reshape(-1, 3)
+    fills = _legend_matches(flat_backgrounds, swatches, set(lookup.values()))
+    # Large charts contain many isolated JPEG and watermark fragments. Keep
+    # repeated labels and reserve a few slots for small swatch-backed groups.
+    minimum = 1 if eligible.size <= 400 else 3
+    selected = [cells for cells in components if len(cells) >= minimum]
+    if minimum > 1:
+        small = [cells for cells in components if len(cells) < minimum and any(cell in fills for cell in cells)]
+        selected.extend(sorted(small, key=lambda cells: -max(contrast[cells]))[:12])
+
+    labels, component_fills = [], []
+    for cells in selected:
+        patch = _representative(cv, gray, x_lines, y_lines, cells, features)
+        ink = _enhanced_ink(cv, patch)
+        if ink is None:
+            continue
+        hints = Counter(fills[cell] for cell in cells if cell in fills)
+        closest = hints.most_common(1)
+        swatch = closest[0][0] if closest and closest[0][1] >= 2 * len(cells) / 3 else None
+        labels.append(_Label(cells, patch, ink, swatch))
+        component_fills.append(np.median(flat_backgrounds[cells], axis=0))
+
+    if labels and palette is not None and len(palette.colors) >= 2:
+        nearest, distances = palette.nearest(np.asarray(component_fills), 2)
+        clear = (distances[:, 0] <= 10) & (distances[:, 1] - distances[:, 0] >= 1.5)
+        for index in np.flatnonzero(clear):
+            code = palette.colors[nearest[index, 0]].code
+            if lookup.get(code.upper()) == code:
+                labels[index].visual = code
+    return labels
+
+
+def _resolve_split(readings, split, codes, label, legend_counts):
+    code, score = split
+    context = _reading_context(readings, codes, label)
+    matches = {match[0] for text, confidence in readings
+               if (match := _normalize_reading(text, confidence, codes, context)) is not None}
+    if code in matches:
+        # A full-word read corroborates the split. Symbol confidence alone must
+        # not turn a lost thin digit into a high-confidence word.
+        return _component_reading([*readings, (code, min(score, 80))], codes, label, legend_counts)
+    if not matches and score >= 60 and len(label.cells) >= 8 and any(text.startswith(code[0]) for text, _ in readings):
+        return codes[code]
+    return None
+
+
+def read_cell_codes(rgb, pixels, x_lines, y_lines, transform, eligible, palette_codes, *, require_ocr=False,
+                    palette=None, legend_counts=None, legend_swatches=()):
     """Return trusted grid readings keyed by zero-based (row, column), plus OCR status."""
     codes = defaultdict(list)
     for code in palette_codes:
@@ -291,47 +475,66 @@ def read_cell_codes(rgb, pixels, x_lines, y_lines, transform, eligible, palette_
         return {}, CellOCR("not_found")
 
     candidates = groups = batches = 0
-    try:
-        import cv2 as cv
+    legend_counts = legend_counts or {}
 
-        backgrounds = _background_colors(pixels, x_lines, y_lines)
-        try:
-            gray, x_lines, y_lines = _ocr_plane(cv, rgb, pixels, x_lines, y_lines, transform)
-            grouped_cells, representatives = _group_cells(cv, gray, x_lines, y_lines, backgrounds, eligible)
-        except cv.error as exc:
-            raise RuntimeError("格内色号 OCR 图像预处理失败") from exc
-        groups = len(grouped_cells)
-        candidates = sum(map(len, grouped_cells))
-        if not groups:
-            return {}, CellOCR("not_found")
-        from tesserocr import PSM
-
-        votes = defaultdict(list)
-        with legend.open_english_ocr() as ocr:
-            ocr.SetVariable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
-            for binary, mode in ((False, PSM.SPARSE_TEXT), (True, PSM.SINGLE_BLOCK)):
-                ocr.SetPageSegMode(mode)
-                # A singleton gets a second pass when the first spelling is plausible.
-                # Repeated shapes also get a second pass to recover small, blurred text.
-                indices = [index for index, group in enumerate(grouped_cells)
-                           if not binary or len(group) > 1
-                           or any(score >= 40 and _normalize_reading(text, score, lookup)
-                                  for text, score in votes[index])]
-                tiles = list(_make_tiles(cv, [representatives[index] for index in indices], binary=binary))
-                for index, reading in _read_tiles(ocr, tiles):
-                    votes[indices[index]].append(reading)
-                batches += _batch_count(tiles)
-            batches += _read_separate_glyphs(cv, ocr, grouped_cells, representatives, votes, lookup)
-    except (ImportError, OSError, RuntimeError) as exc:
+    def unavailable(exc):
         if require_ocr:
             raise legend.OCRUnavailableError(
                 "格内色号 OCR 不可用，请检查 tesserocr 和英文模型 eng.traineddata"
             ) from exc
         return {}, CellOCR("unavailable", candidates, groups, batches)
 
+    try:
+        import cv2 as cv
+        from tesserocr import PSM
+    except (ImportError, OSError) as exc:
+        return unavailable(exc)
+
+    try:
+        backgrounds = _background_colors(pixels, x_lines, y_lines)
+        screenshot = np.shares_memory(rgb, pixels)
+        small_text = screenshot and min(np.median(np.diff(x_lines)), np.median(np.diff(y_lines))) < 22
+        gray, x_lines, y_lines = _ocr_plane(cv, rgb, pixels, x_lines, y_lines, transform)
+        labels = _read_labels(cv, gray, x_lines, y_lines, backgrounds, eligible, screenshot, lookup,
+                              legend_swatches, palette)
+        groups = len(labels)
+        candidates = sum(len(label.cells) for label in labels)
+        if not groups:
+            return {}, CellOCR("not_found")
+
+        votes = defaultdict(list)
+        resolved = {}
+        with legend.open_english_ocr() as ocr:
+            ocr.SetVariable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ")
+            ocr.SetPageSegMode(PSM.SINGLE_BLOCK)
+            for binary in (False, True):
+                indices, tiles = [], []
+                for index, label in enumerate(labels):
+                    if index in resolved:
+                        continue
+                    ink = _enhanced_ink(cv, label.patch, height=24, binary=True) if binary else label.ink
+                    if ink is not None:
+                        indices.append(index)
+                        tiles.append(255 - ink)
+                for tile_index, reading in _read_tiles(ocr, tiles):
+                    votes[indices[tile_index]].append(reading)
+                batches += _batch_count(tiles)
+                for index in indices:
+                    code = _component_reading(votes[index], lookup, labels[index], legend_counts)
+                    if code is not None:
+                        resolved[index] = code
+            if small_text:
+                batches += _retry_small_labels(cv, ocr, labels, votes, resolved)
+            splits, split_batches = _read_separate_glyphs(cv, ocr, labels, lookup, resolved)
+            batches += split_batches
+    except (ImportError, OSError, RuntimeError, cv.error) as exc:
+        return unavailable(exc)
+
     trusted = {}
-    for index, readings in votes.items():
-        code = _trusted_reading(readings, lookup)
+    for index, label in enumerate(labels):
+        code = resolved.get(index) or _component_reading(votes[index], lookup, label, legend_counts, allow_swatch=True)
+        if code is None and index in splits:
+            code = _resolve_split(votes[index], splits[index], lookup, label, legend_counts)
         if code is not None:
-            trusted.update(dict.fromkeys(grouped_cells[index], code))
+            trusted.update(dict.fromkeys((divmod(cell, eligible.shape[1]) for cell in label.cells), code))
     return trusted, CellOCR("available" if trusted else "not_found", candidates, groups, batches, len(trusted))

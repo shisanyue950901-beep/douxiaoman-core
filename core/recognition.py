@@ -9,7 +9,7 @@ from PIL import Image, ImageOps
 
 from .cell_ocr import CellOCR, read_cell_codes
 from .grid import GridDetectionError, locate_grid
-from .legend import Legend, read_legend
+from .legend import Legend, OCRUnavailableError, read_legend
 from .palette import EXAMPLE_PALETTE, Palette, Swatch
 from .screenshot import prepare_screenshot
 
@@ -83,7 +83,7 @@ class Recognition(Pattern):
     review_limit: int | None
     suspicious_total: int
     status: str = "ok"
-    model_version: str = "core-review-v3"
+    model_version: str = "core-review-v4"
     cell_ocr: CellOCR = CellOCR("not_found")
 
 
@@ -132,6 +132,47 @@ def _interiors(lines: np.ndarray, limit: int) -> list[slice]:
 def _corner_pixels(lines: np.ndarray, limit: int, offsets: tuple[float, ...]) -> np.ndarray:
     starts, widths = lines[:-1, None], np.diff(lines)[:, None]
     return np.clip(np.rint(starts + widths * offsets).astype(int), 0, limit - 1)
+
+
+def _sample_cells(pixels: np.ndarray, rows, columns, use_corners: bool):
+    """Measure equal-sized interiors together while bounding the pixel workspace."""
+    shape = (len(rows), len(columns))
+    samples = np.empty((*shape, 3))
+    bright_samples = np.empty_like(samples)
+    spread = np.empty(shape)
+
+    def by_length(bounds):
+        groups = {}
+        for index, bound in enumerate(bounds):
+            addresses = bound if use_corners else np.arange(bound.start, bound.stop)
+            groups.setdefault(len(addresses), []).append((index, addresses))
+        return [(np.array(indices), np.stack(addresses)) for group in groups.values()
+                for indices, addresses in [zip(*group)]]
+
+    column_groups = by_length(columns)
+    for row_ids, ys in by_length(rows):
+        for col_ids, xs in column_groups:
+            height, width = ys.shape[1], xs.shape[1]
+            area = height * width
+            step = max(1, 240_000 // max(1, area * len(col_ids)))
+            for start in range(0, len(row_ids), step):
+                batch = slice(start, start + step)
+                flat = pixels[ys[batch, None, :, None], xs[None, :, None, :]].reshape(-1, len(col_ids), area, 3)
+                coords = np.ix_(row_ids[batch], col_ids)
+                center = np.median(flat, axis=2)
+                samples[coords] = center
+                ordered = np.argsort(flat @ _LUMA, axis=2, kind="stable")
+                bright = np.take_along_axis(flat, ordered[:, :, area // 3:, None], axis=2)
+                bright_samples[coords] = np.median(bright, axis=2)
+                deviations = np.abs(flat - center[..., None, :]).mean(axis=3)
+                variation = np.percentile(deviations, 80, axis=2)
+                if min(height, width) >= 12:
+                    # 上下边带保留被居中文字遮住的底色证据。
+                    band = (height // 5) * width
+                    edges = np.concatenate((deviations[..., :band], deviations[..., -band:]), axis=2)
+                    variation = np.minimum(variation, np.percentile(edges, 80, axis=2))
+                spread[coords] = variation
+    return samples, bright_samples, spread
 
 
 def _calibrate_palette(palette: Palette, samples: np.ndarray, anchors: dict[tuple[int, int], str],
@@ -277,24 +318,7 @@ def recognize_pattern(
         # 取避开格线和居中文字的四角内侧，仍使用去摩尔纹后的取色图。
         columns = _corner_pixels(x_lines, pixels.shape[1], (0.17, 0.24, 0.31, 0.69, 0.76, 0.83))
         rows = _corner_pixels(y_lines, pixels.shape[0], (0.14, 0.20, 0.26, 0.74, 0.80, 0.86))
-    samples = np.empty((len(rows), len(columns), 3))
-    bright_samples = np.empty_like(samples)
-    spread = np.empty(samples.shape[:2])
-    for row, y in enumerate(rows):
-        for column, x in enumerate(columns):
-            interior = pixels[np.ix_(y, x)] if anchors else pixels[y, x]
-            center = np.median(interior, axis=(0, 1))
-            samples[row, column] = center
-            flat = interior.reshape(-1, 3)
-            ordered = np.argsort(flat @ _LUMA, kind="stable")
-            bright_samples[row, column] = np.median(flat[ordered[len(flat) // 3:]], axis=0)
-            deviations = np.abs(interior - center).mean(axis=2)
-            spread[row, column] = np.percentile(deviations, 80)
-            if min(deviations.shape) >= 12:
-                # 大格中居中的印刷色号可能覆盖取样区。上下边带保留底色证据。
-                band = deviations.shape[0] // 5
-                edges = np.r_[deviations[:band].ravel(), deviations[-band:].ravel()]
-                spread[row, column] = min(spread[row, column], np.percentile(edges, 80))
+    samples, bright_samples, spread = _sample_cells(pixels, rows, columns, bool(anchors))
 
     if anchors:
         palette = _calibrate_palette(palette, samples, anchors, blank_code)
@@ -314,8 +338,22 @@ def recognize_pattern(
     eligible = visual_codes != blank_code if blank_code is not None else np.ones(visual_codes.shape, dtype=bool)
     if blank_code is not None:
         palette_codes.remove(blank_code)
+    legend_swatches = []
+    legend_error = None
+    try:
+        legend_status, legend_counts = read_legend(
+            pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr, swatches=legend_swatches,
+            legend_strip=screenshot.legend if screenshot is not None else None,
+        )
+    except OCRUnavailableError as exc:
+        # Preserve the more specific grid OCR error when both stages lack the same engine.
+        legend_error = exc
+        legend_status, legend_counts = "unavailable", {}
     printed, cell_ocr = read_cell_codes(rgb, pixels, x_lines, y_lines, transform, eligible,
-                                         palette_codes, require_ocr=require_ocr)
+                                        palette_codes, require_ocr=require_ocr, palette=palette, legend_counts=legend_counts,
+                                        legend_swatches=legend_swatches if legend_status != "unavailable" else ())
+    if legend_error is not None:
+        raise legend_error
     selected = visual_codes.copy()
     for cell, code in printed.items():
         selected[cell] = code
@@ -325,8 +363,6 @@ def recognize_pattern(
     counts = _counts(codes)
     if blank_code is not None:
         counts.pop(blank_code, None)
-    legend_status, legend_counts = read_legend(pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr,
-                                               legend_strip=screenshot.legend if screenshot is not None else None)
     stats = []
     for code in sorted(counts.keys() | legend_counts.keys()):
         recognized, listed = counts.get(code, 0), legend_counts.get(code)

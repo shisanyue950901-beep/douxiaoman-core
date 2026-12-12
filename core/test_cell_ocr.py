@@ -2,10 +2,12 @@ from functools import partial
 import unittest
 from unittest.mock import patch
 
+import cv2
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from core.cell_ocr import _trusted_reading
-from core.legend import OCRUnavailableError
+from core.cell_ocr import _Label, _component_reading, _legend_matches, _resolve_split, _same_color_components, _trusted_reading
+from core.legend import LegendSwatch, OCRUnavailableError
 from core.palette import Palette, Swatch
 from core.recognition import recognize_pattern
 
@@ -57,6 +59,31 @@ class CellOCRTests(unittest.TestCase):
         self.assertIsNone(_trusted_reading([("G2O", 96), ("G2O", 91)], lookup))
         self.assertEqual(_trusted_reading([("G2O", 90), ("G20", 82)], lookup), "G20")
 
+    def test_components_separate_equal_rgb_with_different_glyphs(self):
+        colors = np.zeros((2, 3, 3))
+        features = np.array([[[1, 0], [1, 0], [0, 1]], [[1, 0], [0, 1], [0, 1]]])
+        eligible = np.array([[True, True, True], [False, True, True]])
+        groups = _same_color_components(colors, features, eligible, 4.5, 0.55)
+        self.assertCountEqual(list(groups), [[0, 1], [2, 4, 5]])
+
+    def test_partial_legend_keeps_unknown_swatches_as_competitors(self):
+        swatches = [LegendSwatch("A25", (230, 230, 230)), LegendSwatch(None, (224, 224, 224)),
+                    LegendSwatch("G20", (60, 65, 65))]
+        fills = np.array([[225, 225, 225], [231, 231, 231], [60, 65, 66]])
+        self.assertEqual(_legend_matches(fills, swatches, {"A25", "G20"}), {1: "A25", 2: "G20"})
+        label = _Label(list(range(8)), np.empty(0), np.empty(0), "A25")
+        lookup = {"A25": "A25", "G20": "G20"}
+        self.assertEqual(_component_reading([], lookup, label, {"A25": 8}, allow_swatch=True), "A25")
+        self.assertIsNone(_component_reading([], lookup, label, {"A25": 7}, allow_swatch=True))
+        self.assertEqual(_component_reading([("G20", 98)], lookup, label, {"A25": 8}, allow_swatch=True), "G20")
+
+    def test_split_needs_evidence_from_the_whole_label(self):
+        label = _Label(list(range(9)), np.empty(0), np.empty(0), None)
+        lookup = {"B18": "B18", "C11": "C11", "C1": "C1"}
+        self.assertIsNone(_resolve_split([("B18", 78)], ("C1", 98), lookup, label, {}))
+        self.assertIsNone(_resolve_split([("C11", 62)], ("C1", 98), lookup, label, {}))
+        self.assertEqual(_resolve_split([("CN", 75)], ("C11", 68), lookup, label, {}), "C11")
+
     def test_conflicts_are_counted_even_at_zero_threshold_and_with_a_capped_list(self):
         result = recognize_pattern(_printed_grid(), _PALETTE, 0, blank_code="BLANK", review_limit=1)
         self.assertEqual(result.suspicious_total, 6)
@@ -83,6 +110,14 @@ class CellOCRTests(unittest.TestCase):
             with self.assertRaises(OCRUnavailableError) as error:
                 recognize(require_ocr=True)
             self.assertIn("montage", str(error.exception.__cause__))
+
+    def test_opencv_preprocessing_failure_is_reported_as_unavailable(self):
+        with patch("core.cell_ocr._cell_patches", side_effect=cv2.error("remap failed")):
+            result = recognize_pattern(_printed_grid(), _PALETTE, blank_code="BLANK")
+            self.assertEqual(result.cell_ocr.status, "unavailable")
+            with self.assertRaisesRegex(OCRUnavailableError, "格内色号 OCR") as error:
+                recognize_pattern(_printed_grid(), _PALETTE, blank_code="BLANK", require_ocr=True)
+            self.assertIn("remap failed", str(error.exception.__cause__))
 
 
 if __name__ == "__main__":
