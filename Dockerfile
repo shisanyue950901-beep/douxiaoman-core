@@ -13,6 +13,7 @@ RUN python -m pip install --no-cache-dir --only-binary=:all: -r core/requirement
 COPY --chmod=644 core/*.py ./core/
 COPY --chmod=644 data/colorcard.mard-221.json data/LICENSE.mard-221.txt ./data/
 
+RUN chmod -R a+rX /app/core /app/data
 USER 65534:65534
 EXPOSE 8765
 CMD ["python", "-B", "-m", "core.server", "--host", "0.0.0.0", "--palette", "mard-221", "--allow-origin", "https://shisanyue950901-beep.github.io", "--palette", "mard-221"]
