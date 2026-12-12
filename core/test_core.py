@@ -107,6 +107,37 @@ class CoreCommandTests(unittest.TestCase):
         self.assertEqual(run.stdout, "")
         self.assertIn("缺少足够的等距网格线", run.stderr)
 
+    def test_recognize_mard_with_local_anchors(self):
+        image = Image.new("RGB", (97, 78), "white")
+        draw = ImageDraw.Draw(image)
+        expected = [["H7", "A1", "BLANK", "A1"], ["A1", "BLANK", "H7", "A1"],
+                    ["H7", "A1", "A1", "BLANK"]]
+        swatches = {"H7": (38, 34, 36), "A1": (250, 245, 205), "BLANK": (183, 162, 181)}
+        for row, line in enumerate(expected):
+            for col, code in enumerate(line):
+                x, y = 8 + col * 20, 8 + row * 20
+                draw.rectangle((x, y, x + 20, y + 20), fill=swatches[code])
+        for x in range(8, 89, 20):
+            draw.line((x, 8, x, 68), fill="black")
+        for y in range(8, 69, 20):
+            draw.line((8, y, 88, y), fill="black")
+
+        path = self.directory / "anchors.json"
+        path.write_text(json.dumps([{"row": 1, "column": 1, "code": "H7"},
+                                    {"row": 1, "column": 3, "code": "BLANK"}]), encoding="utf-8")
+        run = self._run("recognize", image, "--palette", "mard-221", "--anchors", str(path),
+                        "--blank-code", "BLANK")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual(result["palette"], "MARD 221（社区参考）")
+        self.assertEqual(result["codes"], expected)
+        self.assertEqual(result["counts"], {"H7": 3, "A1": 6})
+
+        path.write_text(json.dumps([{"row": 99, "column": 1, "code": "H7"}]), encoding="utf-8")
+        run = self._run("recognize", image, "--palette", "mard-221", "--anchors", str(path))
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("R99C1 超出网格", run.stderr)
+
     def test_printed_legend_flags_whole_missing_color_and_proposes_blank_cells(self):
         sample = DIRTY_SAMPLES[-1]
         image, truth = render(sample)

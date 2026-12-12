@@ -14,4 +14,4 @@ COPY --chmod=644 core/*.py ./core/
 
 USER 65534:65534
 EXPOSE 8765
-CMD ["python", "-B", "-m", "core.server", "--host", "0.0.0.0", "--allow-origin", "https://shisanyue950901-beep.github.io"]
+CMD ["python", "-B", "-m", "core.server", "--host", "0.0.0.0", "--allow-origin", "https://shisanyue950901-beep.github.io", "--palette", "mard-221"]

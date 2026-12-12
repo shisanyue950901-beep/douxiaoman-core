@@ -7,14 +7,15 @@
 在项目根目录调用 `python3 -m core recognize`。输入为 Pillow 可解码的图纸图片路径，例如 PNG、JPEG 或 WebP。核心会应用 EXIF 方向并把透明区域合成到白底。
 
 ```bash
-python3 -B -m core recognize pattern.png --palette palette.json
+python3 -B -m core recognize pattern.png --palette mard-221
 python3 -B -m core recognize pattern.jpg --palette palette.json --blank-code BLANK --output result.json
 ```
 
 | 参数 | 约定 |
 | --- | --- |
-| `--palette` | JSON 色卡，结构为 `{"name":"色卡名","colors":[{"code":"A1","rgb":[255,255,255]}]}`。省略时使用 16 色示例卡。接入时传原图对应的品牌色卡。 |
-| `--blank-code` | 可选，须是色卡中专门定义为空格的色号，例如 `BLANK`。对应矩阵格仍为该字符串，逐色颗数排除该值。省略时所有色卡色号都按豆色处理。 |
+| `--palette` | `mard-221` 使用 MARD 基础社区参考色卡。`example` 为默认 16 色示例卡。自定义路径仍读取 `{"name":"色卡名","colors":[{"code":"A1","rgb":[255,255,255]}]}`。 |
+| `--blank-code` | 可选。空格保留此色号并从颗数排除。色号须在所用色卡中，或者由 `--anchors` 提供确认为空格的格子，例如 `BLANK`。 |
+| `--anchors` | 可选，仅用于 `recognize` 命令和下方 Python 接口。文件每项为 `{"row":1,"column":3,"code":"H7"}`，行列从 1 开始。 |
 | `--threshold` | 可选，范围 `[0,1]`。置信度严格小于阈值的格子判为标红。JSON 的 `confidence_threshold` 返回实际生效的值。 |
 | `--review-limit` | 可选，正整数，默认 `40`。可疑清单最多返回这么多条。 |
 | `--expected-size` | 可选，已确认的列数×行数，例 `20x20`。自动检测的行列数与预期不符时报错。 |
@@ -25,10 +26,11 @@ python3 -B -m core recognize pattern.jpg --palette palette.json --blank-code BLA
 ```python
 from io import BytesIO
 from PIL import Image
-from core.palette import Palette
+from core.palette import load_palette
 from core.recognition import recognize_pattern
 
-def recognize_upload(image_bytes: bytes, palette: Palette) -> dict:
+def recognize_upload(image_bytes: bytes) -> dict:
+    palette = load_palette("mard-221")
     with Image.open(BytesIO(image_bytes)) as image:
         return recognize_pattern(image, palette).to_payload(palette)
 ```
@@ -37,12 +39,19 @@ def recognize_upload(image_bytes: bytes, palette: Palette) -> dict:
 
 `recognize` 在常规网格定位失败后，会尝试拍屏照片预处理。它依据两轴格线周期定位图纸，校正透视，抑制高频摩尔纹并在亮度图上做局部对比度增强。验证边界和原图覆盖后裁掉外围区域，再用配置的色卡逐格取色。若发现边缘格未完整入镜，HTTP 返回 `422 grid_detection_failed` 并提示重拍。此分支按网格边界裁切，可能裁掉网格外的独立图例。格内印刷色号可供人工复核，识别输出仍由配置的色卡决定。
 
+MARD 内置卡读取 `data/colorcard.mard-221.json`，其中 220 个有社区 RGB 的色号参与匹配。H1 的 RGB 缺失。拍屏时可按清楚的格内标签提供本图校准格。每格取四角内侧的像素中位数，同一色号的多个校准格再取中位数。校准 RGB 只在该次识别中覆盖对应色号，其余色号继续使用色卡参考值。Python 参数为 `anchors={(1, 3): "H7"}`。CLI 示例使用一份校准格数组文件。
+
+```bash
+python3 -B -m core recognize pattern.jpg --palette mard-221 --anchors anchors.json --blank-code BLANK
+```
+
 ## 本地 HTTP 服务
 
 在项目根目录启动。`--host` 默认为 `127.0.0.1`，端口按 `--port`、环境变量 `PORT`、`8765` 的顺序取值。服务监听前会导入 NumPy、Pillow 和 OpenCV，并实际加载 Tesseract 英文模型。任一项失败会在标准错误输出原因并以退出码 `2` 结束。
 
 ```bash
 python3 -B -m core.server
+python3 -B -m core.server --port 8765 --palette mard-221
 python3 -B -m core.server --port 8765 --palette palette.json --blank-code BLANK
 ```
 
@@ -76,6 +85,8 @@ curl --noproxy '*' -fsS -F image=@pattern.png 'http://127.0.0.1:8765/core/recogn
 在 Render 创建 Web Service，Language 选 `Docker`，Instance Type 选 `Free`。Root Directory 留空，Docker Build Context Directory 填 `.`，Dockerfile Path 填 `./core/Dockerfile`，Health Check Path 填 `/health`。Docker Command 留空，镜像启动后监听 `0.0.0.0` 和 Render 注入的 `PORT`，并通过 `--allow-origin` 放行 `https://shisanyue950901-beep.github.io`。参见 [Render Docker 部署](https://render.com/docs/docker)、[端口绑定](https://render.com/docs/web-services#port-binding)和[健康检查](https://render.com/docs/health-checks)。
 
 拍屏预处理重部署须同时推送 `core/grid.py` 和 `core/photo.py`。现有 Dockerfile 的 `COPY core/*.py` 会收录这两个文件，沿用 `core/requirements.txt` 锁定的依赖。部署后用 `/health` 和 `POST /core/recognize` 检查健康状态及识别结果。
+
+镜像也包含 MARD 色卡与对应 MIT 许可。启用时在服务启动命令追加 `--palette mard-221`。
 
 在项目根目录执行以下命令构建和运行镜像。
 

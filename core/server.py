@@ -13,7 +13,6 @@ from importlib import import_module
 from io import BytesIO
 import json
 import os
-from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
@@ -198,15 +197,15 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认 127.0.0.1")
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", "8765"),
                         help="监听端口，默认使用 PORT，未设置时为 8765")
-    parser.add_argument("--palette", type=Path, help="自定义色卡 JSON")
+    parser.add_argument("--palette", default="example", help="内置色卡 mard-221、example（默认）或自定义 JSON 路径")
     parser.add_argument("--blank-code", help="视为空格的色卡色号")
     parser.add_argument("--allow-origin", help="允许跨源访问的前端 origin，例如 http://127.0.0.1:8000")
     args = parser.parse_args()
     try:
         _check_dependencies()
-        from .palette import EXAMPLE_PALETTE, Palette
+        from .palette import load_palette
 
-        palette = Palette.from_json(args.palette) if args.palette else EXAMPLE_PALETTE
+        palette = load_palette(args.palette)
         if args.blank_code is not None and args.blank_code not in {color.code for color in palette.colors}:
             raise ValueError("空白色号必须在所用色卡中")
         if args.allow_origin is not None and not re.fullmatch(r"https?://[a-zA-Z0-9.-]+(?::[0-9]+)?",

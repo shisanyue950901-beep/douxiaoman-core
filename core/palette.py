@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -97,3 +98,24 @@ EXAMPLE_PALETTE = Palette("示例色卡", (
     Swatch("S15", (145, 105, 190)),  # 紫
     Swatch("S16", (232, 217, 189)),  # 浅米色
 ))
+
+
+@lru_cache(maxsize=1)
+def _mard_221_palette() -> Palette:
+    path = Path(__file__).resolve().parent.parent / "data" / "colorcard.mard-221.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    colors = tuple(
+        Swatch(item["code"], tuple(item["rgb"][channel] for channel in "rgb"))
+        for item in data["colors"]
+        if item["code"] and item["rgb"] is not None and item["verification"]["status"] != "deprecated"
+    )
+    return Palette("MARD 221（社区参考）", colors)
+
+
+def load_palette(selection: str = "example") -> Palette:
+    """加载内置色卡或既有扁平 JSON 文件。"""
+    if selection == "example":
+        return EXAMPLE_PALETTE
+    if selection == "mard-221":
+        return _mard_221_palette()
+    return Palette.from_json(selection)

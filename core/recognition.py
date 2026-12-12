@@ -9,7 +9,7 @@ from PIL import Image, ImageOps
 
 from .grid import GridDetectionError, locate_grid
 from .legend import Legend, read_legend
-from .palette import EXAMPLE_PALETTE, Palette
+from .palette import EXAMPLE_PALETTE, Palette, Swatch
 
 
 @dataclass(frozen=True)
@@ -126,6 +126,27 @@ def _interiors(lines: np.ndarray, limit: int) -> list[slice]:
     return bounds
 
 
+def _corner_pixels(lines: np.ndarray, limit: int, offsets: tuple[float, ...]) -> np.ndarray:
+    starts, widths = lines[:-1, None], np.diff(lines)[:, None]
+    return np.clip(np.rint(starts + widths * offsets).astype(int), 0, limit - 1)
+
+
+def _calibrate_palette(palette: Palette, samples: np.ndarray, anchors: dict[tuple[int, int], str],
+                       blank_code: str | None) -> Palette:
+    """用用户确认的格子生成本图的色值，保留其余色号的参考 RGB。"""
+    known = {swatch.code: swatch.rgb for swatch in palette.colors}
+    observations: dict[str, list[np.ndarray]] = {}
+    for (row, column), code in anchors.items():
+        if not (1 <= row <= samples.shape[0] and 1 <= column <= samples.shape[1]):
+            raise ValueError(f"校准坐标 R{row}C{column} 超出网格")
+        if code not in known and code != blank_code:
+            raise ValueError(f"校准色号 {code} 不在所用色卡中")
+        observations.setdefault(code, []).append(samples[row - 1, column - 1])
+    for code, observed in observations.items():
+        known[code] = tuple(np.rint(np.median(observed, axis=0)).astype(int).tolist())
+    return Palette(palette.name, tuple(Swatch(code, rgb) for code, rgb in known.items()))
+
+
 def _color_shift(samples: np.ndarray, palette: Palette, indices: np.ndarray, distances: np.ndarray,
                  blank_code: str | None) -> np.ndarray:
     if len(palette.colors) < 3:
@@ -222,6 +243,7 @@ def recognize_pattern(
     review_limit: int | None = DEFAULT_REVIEW_LIMIT,
     expected_size: tuple[int, int] | None = None,
     require_ocr: bool = False,
+    anchors: dict[tuple[int, int], str] | None = None,
 ) -> Recognition:
     """自动定位网格，返回逐格色号、置信度和从 1 开始编号的待复核坐标。"""
     if not 0 <= confidence_threshold <= 1:
@@ -232,7 +254,7 @@ def recognize_pattern(
                                       or any(type(size) is not int or size < 2 for size in expected_size)):
         raise ValueError("预期尺寸需要至少为 2 的列数和行数")
     palette_codes = {color.code for color in palette.colors}
-    if blank_code is not None and blank_code not in palette_codes:
+    if blank_code is not None and blank_code not in palette_codes and blank_code not in (anchors or {}).values():
         raise ValueError("空白色号必须在所用色卡中")
     pixels, x_lines, y_lines, transform = locate_grid(np.asarray(_rgb_image(image)))
     size = (len(x_lines) - 1, len(y_lines) - 1)
@@ -241,12 +263,16 @@ def recognize_pattern(
                                  "请重新拍摄或校正")
     columns = _interiors(x_lines, pixels.shape[1])
     rows = _interiors(y_lines, pixels.shape[0])
+    if anchors:
+        # 取避开格线和居中文字的四角内侧，仍使用去摩尔纹后的取色图。
+        columns = _corner_pixels(x_lines, pixels.shape[1], (0.17, 0.24, 0.31, 0.69, 0.76, 0.83))
+        rows = _corner_pixels(y_lines, pixels.shape[0], (0.14, 0.20, 0.26, 0.74, 0.80, 0.86))
     samples = np.empty((len(rows), len(columns), 3))
     bright_samples = np.empty_like(samples)
     spread = np.empty(samples.shape[:2])
     for row, y in enumerate(rows):
         for column, x in enumerate(columns):
-            interior = pixels[y, x]
+            interior = pixels[np.ix_(y, x)] if anchors else pixels[y, x]
             center = np.median(interior, axis=(0, 1))
             samples[row, column] = center
             flat = interior.reshape(-1, 3)
@@ -260,8 +286,11 @@ def recognize_pattern(
                 edges = np.r_[deviations[:band].ravel(), deviations[-band:].ravel()]
                 spread[row, column] = min(spread[row, column], np.percentile(edges, 80))
 
+    if anchors:
+        palette = _calibrate_palette(palette, samples, anchors, blank_code)
+        palette_codes = {color.code for color in palette.colors}
     indices, distances = palette.nearest(samples, 3)
-    offset = _color_shift(samples, palette, indices, distances, blank_code)
+    offset = _color_shift(samples, palette, indices, distances, blank_code) if not anchors else np.zeros(3)
     changed = np.zeros(samples.shape[:2], dtype=bool)
     if np.any(offset):
         samples = np.clip(samples - offset, 0, 255)
