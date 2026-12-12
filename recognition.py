@@ -1,0 +1,306 @@
+"""照片转图纸与已有网格图纸识别的 Python 接口。"""
+
+from collections import Counter
+from dataclasses import asdict, dataclass
+from math import ceil, floor
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from .grid import GridDetectionError, locate_grid
+from .legend import Legend, read_legend
+from .palette import EXAMPLE_PALETTE, Palette
+
+
+@dataclass(frozen=True)
+class Pattern:
+    codes: list[list[str]]
+    counts: dict[str, int]
+
+    @property
+    def rows(self) -> int:
+        return len(self.codes)
+
+    @property
+    def columns(self) -> int:
+        return len(self.codes[0])
+
+    def to_payload(self, palette: Palette) -> dict:
+        return {"palette": palette.name, "rows": self.rows, "columns": self.columns, **asdict(self)}
+
+
+@dataclass(frozen=True)
+class UncertainCell:
+    row: int
+    column: int
+    code: str
+    confidence: float
+
+
+@dataclass(frozen=True)
+class SuspiciousCell(UncertainCell):
+    candidate_codes: list[str]
+    reasons: list[str]
+
+
+@dataclass(frozen=True)
+class ColorStat:
+    code: str
+    recognized: int
+    legend: int | None
+    delta: int | None
+
+
+@dataclass(frozen=True)
+class HintCell:
+    row: int
+    column: int
+    basis: str
+
+
+@dataclass(frozen=True)
+class MissingColorHint:
+    code: str
+    missing_count: int
+    candidate_cells: list[HintCell]
+
+
+@dataclass(frozen=True)
+class Recognition(Pattern):
+    confidence: list[list[float]]
+    low_confidence: list[UncertainCell]
+    x_lines: list[float]
+    y_lines: list[float]
+    image_to_grid: list[list[float]]
+    blank_code: str | None
+    color_stats: list[ColorStat]
+    legend: Legend
+    suspicious_cells: list[SuspiciousCell]
+    missing_color_hints: list[MissingColorHint]
+    confidence_threshold: float
+    review_limit: int | None
+    suspicious_total: int
+    status: str = "ok"
+    model_version: str = "core-review-v2"
+
+
+DEFAULT_CONFIDENCE_THRESHOLD = 0.70
+DEFAULT_REVIEW_LIMIT = 40
+_LUMA = np.array([0.299, 0.587, 0.114])
+
+
+def _rgb_image(image: Image.Image) -> Image.Image:
+    oriented = ImageOps.exif_transpose(image)
+    if "A" in oriented.getbands() or "a" in oriented.getbands() or "transparency" in oriented.info:
+        background = Image.new("RGBA", oriented.size, "white")
+        return Image.alpha_composite(background, oriented.convert("RGBA")).convert("RGB")
+    return oriented.convert("RGB")
+
+
+def _codes(indices: np.ndarray, palette: Palette) -> list[list[str]]:
+    codes = np.asarray([color.code for color in palette.colors])
+    return codes[indices].tolist()
+
+
+def _counts(codes: list[list[str]]) -> dict[str, int]:
+    return dict(sorted(Counter(code for row in codes for code in row).items()))
+
+
+def photo_to_pattern(
+    image: Image.Image, columns: int, rows: int, palette: Palette = EXAMPLE_PALETTE,
+) -> Pattern:
+    """按目标宽高比居中裁剪，用 BOX 像素化并统计每种色号的颗数。"""
+    if columns < 1 or rows < 1:
+        raise ValueError("目标格数的宽和高都必须为正整数")
+    resized = ImageOps.fit(_rgb_image(image), (columns, rows), method=Image.Resampling.BOX)
+    indices, _, _ = palette.match(np.asarray(resized))
+    codes = _codes(indices, palette)
+    return Pattern(codes, _counts(codes))
+
+
+def _interiors(lines: np.ndarray, limit: int) -> list[slice]:
+    bounds = []
+    for start, end in zip(lines, lines[1:]):
+        inset = (end - start) * 0.25
+        bounds.append(slice(max(0, ceil(start + inset)), min(limit, floor(end - inset) + 1)))
+    return bounds
+
+
+def _color_shift(samples: np.ndarray, palette: Palette, indices: np.ndarray, distances: np.ndarray,
+                 blank_code: str | None) -> np.ndarray:
+    if len(palette.colors) < 3:
+        return np.zeros(3)
+    reliable = (distances[..., 0] < 10) & (distances[..., 0] < 0.6 * distances[..., 1])
+    residuals = []
+    for index in np.unique(indices[..., 0][reliable]):
+        swatch = palette.colors[index]
+        mask = reliable & (indices[..., 0] == index)
+        if swatch.code != blank_code and np.count_nonzero(mask) >= 3:
+            residuals.append(np.median(samples[mask] - swatch.rgb, axis=0))
+    if len(residuals) < 3:
+        return np.zeros(3)
+
+    residuals = np.asarray(residuals)
+    near = np.max(np.abs(residuals[:, None] - residuals[None, :]), axis=-1) <= 4
+    support = near.sum(axis=1)
+    strongest = np.argmax(support)
+    offset = np.median(residuals[near[strongest]], axis=0)
+    if support[strongest] >= max(3, 0.6 * len(residuals)) and 4 <= np.max(np.abs(offset)) <= 24:
+        return offset
+    return np.zeros(3)
+
+
+def _missing_hints(
+    stats: list[ColorStat], codes: np.ndarray, candidates: np.ndarray, distances: np.ndarray,
+    blank_code: str | None,
+) -> list[MissingColorHint]:
+    hints = []
+    surplus = np.isin(codes, [stat.code for stat in stats if stat.delta is not None and stat.delta > 0])
+    blanks = codes == blank_code if blank_code is not None else np.zeros(codes.shape, dtype=bool)
+    plausible = (distances[..., 1:] <= 23) & (distances[..., 1:] - distances[..., :1] <= 12)
+    for stat in stats:
+        if not stat.delta or stat.delta >= 0 or stat.recognized != 0:
+            continue
+        visually_close = np.any((candidates[..., 1:] == stat.code) & plausible, axis=-1)
+        visual_review = (surplus | blanks) & visually_close
+        ranked = []
+        for row, column in np.argwhere(visual_review | blanks):
+            if visual_review[row, column]:
+                rank = np.flatnonzero(candidates[row, column] == stat.code)[0]
+                distance = float(distances[row, column, rank])
+            else:
+                distance = float("inf")
+            basis = "blank" if blanks[row, column] else "color_similarity"
+            ranked.append((distance, int(row), int(column), basis))
+        cells = [HintCell(row + 1, column + 1, basis)
+                 for _, row, column, basis in sorted(ranked)[:-stat.delta]]
+        hints.append(MissingColorHint(stat.code, -stat.delta, cells))
+    return hints
+
+
+def _review_scores(
+    samples: np.ndarray, bright_samples: np.ndarray, spread: np.ndarray, palette: Palette,
+    indices: np.ndarray, distances: np.ndarray, candidates: np.ndarray, stats: list[ColorStat],
+    hints: list[MissingColorHint],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    matched_rgb = np.asarray([swatch.rgb for swatch in palette.colors])[indices]
+    best = distances[..., 0]
+    luma_error = np.abs((samples - matched_rgb[..., 0, :]) @ _LUMA)
+    bright_distances = palette.distances_to(bright_samples, indices)
+    bright_index = bright_distances.argmin(axis=-1)[..., None]
+    bright_code = np.take_along_axis(candidates, bright_index, axis=-1)[..., 0]
+    bright_advantage = bright_distances[..., 0] - bright_distances.min(axis=-1)
+    # 限制亮度偏差的权重，减少整片阴影抢占复核列表。较亮像素支持其他色号时提高优先级。
+    risk = (best / 38) ** 2 + (np.minimum(luma_error, 10) / 14) ** 2 + (spread / 60) ** 2
+    risk += 0.10 * np.minimum(bright_advantage, 8)
+    surplus = np.isin(candidates[..., 0], [stat.code for stat in stats if (stat.delta or 0) > 0])
+    deficits = [stat.code for stat in stats if (stat.delta or 0) < 0]
+    legend_risk = 0.25 * (surplus & np.isin(bright_code, deficits))
+    if len(palette.colors) > 1:
+        gap = distances[..., 1] - best
+        risk += np.maximum(0, 1 - gap / 5) * (0.3 + np.minimum(best / 8, 1))
+        duplicates = np.all(matched_rgb[..., 0, :] == matched_rgb[..., 1, :], axis=-1)
+        risk += duplicates * 2
+        legend_risk += 0.50 * (surplus & np.isin(candidates[..., 1], deficits) & (gap < 12))
+    visual = np.round(np.exp(-0.35 * risk), 3)
+    confidence = np.round(np.exp(-0.35 * (risk + legend_risk)), 3)
+    legend_review = legend_risk > 0
+    for hint in hints:
+        for cell in hint.candidate_cells:
+            row, column = cell.row - 1, cell.column - 1
+            legend_review[row, column] = True
+            confidence[row, column] = min(confidence[row, column], 0.60)
+    return visual, confidence, legend_review
+
+
+def recognize_pattern(
+    image: Image.Image,
+    palette: Palette = EXAMPLE_PALETTE,
+    confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    *,
+    blank_code: str | None = None,
+    review_limit: int | None = DEFAULT_REVIEW_LIMIT,
+    expected_size: tuple[int, int] | None = None,
+    require_ocr: bool = False,
+) -> Recognition:
+    """自动定位网格，返回逐格色号、置信度和从 1 开始编号的待复核坐标。"""
+    if not 0 <= confidence_threshold <= 1:
+        raise ValueError("置信度阈值必须在 0 到 1 之间")
+    if review_limit is not None and (type(review_limit) is not int or review_limit < 1):
+        raise ValueError("可疑清单上限必须是正整数")
+    if expected_size is not None and (len(expected_size) != 2
+                                      or any(type(size) is not int or size < 2 for size in expected_size)):
+        raise ValueError("预期尺寸需要至少为 2 的列数和行数")
+    palette_codes = {color.code for color in palette.colors}
+    if blank_code is not None and blank_code not in palette_codes:
+        raise ValueError("空白色号必须在所用色卡中")
+    pixels, x_lines, y_lines, transform = locate_grid(np.asarray(_rgb_image(image)))
+    size = (len(x_lines) - 1, len(y_lines) - 1)
+    if expected_size is not None and size != expected_size:
+        raise GridDetectionError(f"网格尺寸为 {size[0]}×{size[1]}，预期为 {expected_size[0]}×{expected_size[1]}，"
+                                 "请重新拍摄或校正")
+    columns = _interiors(x_lines, pixels.shape[1])
+    rows = _interiors(y_lines, pixels.shape[0])
+    samples = np.empty((len(rows), len(columns), 3))
+    bright_samples = np.empty_like(samples)
+    spread = np.empty(samples.shape[:2])
+    for row, y in enumerate(rows):
+        for column, x in enumerate(columns):
+            interior = pixels[y, x]
+            center = np.median(interior, axis=(0, 1))
+            samples[row, column] = center
+            flat = interior.reshape(-1, 3)
+            ordered = np.argsort(flat @ _LUMA, kind="stable")
+            bright_samples[row, column] = np.median(flat[ordered[len(flat) // 3:]], axis=0)
+            deviations = np.abs(interior - center).mean(axis=2)
+            spread[row, column] = np.percentile(deviations, 80)
+            if min(deviations.shape) >= 12:
+                # 大格中居中的印刷色号可能覆盖取样区。上下边带保留底色证据。
+                band = deviations.shape[0] // 5
+                edges = np.r_[deviations[:band].ravel(), deviations[-band:].ravel()]
+                spread[row, column] = min(spread[row, column], np.percentile(edges, 80))
+
+    indices, distances = palette.nearest(samples, 3)
+    offset = _color_shift(samples, palette, indices, distances, blank_code)
+    changed = np.zeros(samples.shape[:2], dtype=bool)
+    if np.any(offset):
+        samples = np.clip(samples - offset, 0, 255)
+        bright_samples = np.clip(bright_samples - offset, 0, 255)
+        corrected, distances = palette.nearest(samples, 3)
+        changed = indices[..., 0] != corrected[..., 0]
+        indices = corrected
+
+    candidates = np.asarray([color.code for color in palette.colors])[indices]
+    codes = candidates[..., 0].tolist()
+    counts = _counts(codes)
+    if blank_code is not None:
+        counts.pop(blank_code, None)
+        palette_codes.remove(blank_code)
+    legend_status, legend_counts = read_legend(pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr)
+    stats = []
+    for code in sorted(counts.keys() | legend_counts.keys()):
+        recognized, listed = counts.get(code, 0), legend_counts.get(code)
+        stats.append(ColorStat(code, recognized, listed, recognized - listed if listed is not None else None))
+    legend = Legend(legend_status, legend_counts, [stat.code for stat in stats if stat.delta not in (0, None)])
+    hints = _missing_hints(stats, candidates[..., 0], candidates, distances, blank_code)
+    visual, confidence, legend_review = _review_scores(
+        samples, bright_samples, spread, palette, indices, distances, candidates, stats, hints,
+    )
+    flagged = np.argwhere(confidence < confidence_threshold)
+    # np.argwhere 已按行列排序，稳定排序保留分数相同时的次序。
+    order = np.argsort(confidence[flagged[:, 0], flagged[:, 1]], kind="stable")
+    suspicious = []
+    for row, column in flagged[order[:review_limit]]:
+        reasons = []
+        if visual[row, column] < confidence_threshold:
+            reasons.append("low_visual_confidence")
+        if changed[row, column]:
+            reasons.append("color_shift")
+        if legend_review[row, column]:
+            reasons.append("legend_mismatch")
+        suspicious.append(SuspiciousCell(int(row) + 1, int(column) + 1, codes[row][column],
+                                         float(confidence[row, column]), candidates[row, column].tolist(), reasons))
+    low_confidence = [UncertainCell(cell.row, cell.column, cell.code, cell.confidence) for cell in suspicious]
+    return Recognition(codes, counts, confidence.tolist(), low_confidence, x_lines.tolist(), y_lines.tolist(),
+                       transform.tolist(), blank_code, stats, legend, suspicious, hints,
+                       confidence_threshold, review_limit, len(flagged))
