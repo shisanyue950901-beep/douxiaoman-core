@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from .legend import OCRUnavailableError
 from .palette import load_palette
 from .recognition import DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_REVIEW_LIMIT, photo_to_pattern, recognize_pattern
 
@@ -63,13 +64,14 @@ def main() -> None:
             else:
                 pattern = recognize_pattern(image, palette, args.threshold, blank_code=args.blank_code,
                                             review_limit=args.review_limit, expected_size=args.expected_size,
+                                            require_ocr=True,
                                             anchors=_anchors(args.anchors) if args.anchors else None)
         payload = json.dumps(pattern.to_payload(palette), ensure_ascii=False, indent=2) + "\n"
         if args.output:
             args.output.write_text(payload, encoding="utf-8")
         else:
             print(payload, end="")
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+    except (OSError, ValueError, Image.DecompressionBombError, OCRUnavailableError) as exc:
         parser.exit(2, f"错误：{exc}\n")
 
 

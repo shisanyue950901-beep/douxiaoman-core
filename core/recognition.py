@@ -1,12 +1,13 @@
 """照片转图纸与已有网格图纸识别的 Python 接口。"""
 
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from math import ceil, floor
 
 import numpy as np
 from PIL import Image, ImageOps
 
+from .cell_ocr import CellOCR, read_cell_codes
 from .grid import GridDetectionError, locate_grid
 from .legend import Legend, read_legend
 from .palette import EXAMPLE_PALETTE, Palette, Swatch
@@ -82,7 +83,8 @@ class Recognition(Pattern):
     review_limit: int | None
     suspicious_total: int
     status: str = "ok"
-    model_version: str = "core-review-v2"
+    model_version: str = "core-review-v3"
+    cell_ocr: CellOCR = CellOCR("not_found")
 
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.70
@@ -202,7 +204,7 @@ def _missing_hints(
 
 def _review_scores(
     samples: np.ndarray, bright_samples: np.ndarray, spread: np.ndarray, palette: Palette,
-    indices: np.ndarray, distances: np.ndarray, candidates: np.ndarray, stats: list[ColorStat],
+    indices: np.ndarray, distances: np.ndarray, candidates: np.ndarray, codes: np.ndarray, stats: list[ColorStat],
     hints: list[MissingColorHint],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     matched_rgb = np.asarray([swatch.rgb for swatch in palette.colors])[indices]
@@ -215,7 +217,7 @@ def _review_scores(
     # 限制亮度偏差的权重，减少整片阴影抢占复核列表。较亮像素支持其他色号时提高优先级。
     risk = (best / 38) ** 2 + (np.minimum(luma_error, 10) / 14) ** 2 + (spread / 60) ** 2
     risk += 0.10 * np.minimum(bright_advantage, 8)
-    surplus = np.isin(candidates[..., 0], [stat.code for stat in stats if (stat.delta or 0) > 0])
+    surplus = np.isin(codes, [stat.code for stat in stats if (stat.delta or 0) > 0])
     deficits = [stat.code for stat in stats if (stat.delta or 0) < 0]
     legend_risk = 0.25 * (surplus & np.isin(bright_code, deficits))
     if len(palette.colors) > 1:
@@ -308,11 +310,21 @@ def recognize_pattern(
         indices = corrected
 
     candidates = np.asarray([color.code for color in palette.colors])[indices]
-    codes = candidates[..., 0].tolist()
+    visual_codes = candidates[..., 0]
+    eligible = visual_codes != blank_code if blank_code is not None else np.ones(visual_codes.shape, dtype=bool)
+    if blank_code is not None:
+        palette_codes.remove(blank_code)
+    printed, cell_ocr = read_cell_codes(rgb, pixels, x_lines, y_lines, transform, eligible,
+                                         palette_codes, require_ocr=require_ocr)
+    selected = visual_codes.copy()
+    for cell, code in printed.items():
+        selected[cell] = code
+    conflicts = selected != visual_codes
+    cell_ocr = replace(cell_ocr, conflicts=int(conflicts.sum()))
+    codes = selected.tolist()
     counts = _counts(codes)
     if blank_code is not None:
         counts.pop(blank_code, None)
-        palette_codes.remove(blank_code)
     legend_status, legend_counts = read_legend(pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr,
                                                legend_strip=screenshot.legend if screenshot is not None else None)
     stats = []
@@ -320,13 +332,16 @@ def recognize_pattern(
         recognized, listed = counts.get(code, 0), legend_counts.get(code)
         stats.append(ColorStat(code, recognized, listed, recognized - listed if listed is not None else None))
     legend = Legend(legend_status, legend_counts, [stat.code for stat in stats if stat.delta not in (0, None)])
-    hints = _missing_hints(stats, candidates[..., 0], candidates, distances, blank_code)
+    hints = _missing_hints(stats, selected, candidates, distances, blank_code)
     visual, confidence, legend_review = _review_scores(
-        samples, bright_samples, spread, palette, indices, distances, candidates, stats, hints,
+        samples, bright_samples, spread, palette, indices, distances, candidates, selected, stats, hints,
     )
-    flagged = np.argwhere(confidence < confidence_threshold)
-    # np.argwhere 已按行列排序，稳定排序保留分数相同时的次序。
-    order = np.argsort(confidence[flagged[:, 0], flagged[:, 1]], kind="stable")
+    conflict_score = round(max(0, min(0.60, confidence_threshold - 0.001)), 3)
+    confidence[conflicts] = np.minimum(confidence[conflicts], conflict_score)
+    flagged = np.argwhere((confidence < confidence_threshold) | conflicts)
+    # np.argwhere 已按行列排序。先列出证据冲突，再按分数和行列排序。
+    coordinates = tuple(flagged.T)
+    order = np.lexsort((confidence[coordinates], ~conflicts[coordinates]))
     suspicious = []
     for row, column in flagged[order[:review_limit]]:
         reasons = []
@@ -336,9 +351,13 @@ def recognize_pattern(
             reasons.append("color_shift")
         if legend_review[row, column]:
             reasons.append("legend_mismatch")
-        suspicious.append(SuspiciousCell(int(row) + 1, int(column) + 1, codes[row][column],
-                                         float(confidence[row, column]), candidates[row, column].tolist(), reasons))
+        if conflicts[row, column]:
+            reasons.append("cell_ocr_conflict")
+        code = codes[row][column]
+        alternatives = list(dict.fromkeys([code, *candidates[row, column].tolist()]))[:3]
+        suspicious.append(SuspiciousCell(int(row) + 1, int(column) + 1, code,
+                                         float(confidence[row, column]), alternatives, reasons))
     low_confidence = [UncertainCell(cell.row, cell.column, cell.code, cell.confidence) for cell in suspicious]
     return Recognition(codes, counts, confidence.tolist(), low_confidence, x_lines.tolist(), y_lines.tolist(),
                        transform.tolist(), blank_code, stats, legend, suspicious, hints,
-                       confidence_threshold, review_limit, len(flagged))
+                       confidence_threshold, review_limit, len(flagged), cell_ocr=cell_ocr)

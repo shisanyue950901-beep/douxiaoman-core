@@ -53,6 +53,7 @@ def _post(port: int, photo: Path, repeat: int) -> tuple[int, dict, float]:
     request = Request(f"http://127.0.0.1:{port}/core/recognize", photo.read_bytes(),
                       {"Content-Type": "image/jpeg"})
     elapsed = []
+    previous = None
     for _ in range(repeat):
         start = perf_counter()
         try:
@@ -62,50 +63,90 @@ def _post(port: int, photo: Path, repeat: int) -> tuple[int, dict, float]:
             with error:
                 status, payload = error.code, json.load(error)
         elapsed.append(perf_counter() - start)
+        if previous is not None and (status, payload) != previous:
+            raise ValueError(f"{photo.name} 重复请求返回不一致")
+        previous = status, payload
     return status, payload, median(elapsed)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--baseline-port", type=int, help="同时对比关闭格内 OCR 的服务")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--details", action="store_true", help="逐色打印识别数、OCR 数和差值")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat 需要正整数")
+    if args.baseline_port == args.port:
+        parser.error("--baseline-port 需要与 --port 不同")
 
     samples = Path(__file__).resolve().parent.parent / "docs" / "真实样本"
-    for photo in sorted(samples.glob("*.jpg")):
-        prefix = photo.name[:8]
-        if prefix not in _SCREENSHOTS.keys() | _SAMPLES.keys() | _CLIPPED:
+    failures = []
+    by_type = {"截图": [0, 0], "拍屏": [0, 0]}
+    baseline_hits = {"截图": 0, "拍屏": 0}
+    legend_hits = legend_total = 0
+    for prefix in sorted(_SCREENSHOTS.keys() | _SAMPLES.keys() | _CLIPPED):
+        matches = list(samples.glob(f"{prefix}-*.jpg"))
+        if len(matches) != 1:
+            failures.append(f"{prefix} 应有 1 个样本文件，实际 {len(matches)} 个")
             continue
+        photo, = matches
+        if args.baseline_port is not None:
+            baseline_status, baseline, baseline_elapsed = _post(args.baseline_port, photo, args.repeat)
         status, payload, elapsed = _post(args.port, photo, args.repeat)
+        if args.baseline_port is not None:
+            print(f"{prefix} 基线 {baseline_elapsed:.3f}s，HTTP 增量 {elapsed - baseline_elapsed:+.3f}s", flush=True)
+            geometry = ("columns", "rows", "x_lines", "y_lines", "image_to_grid", "error")
+            legend_fields = ("status", "counts")
+            if (status != baseline_status or any(payload.get(field) != baseline.get(field) for field in geometry)
+                    or any(payload.get("legend", {}).get(field) != baseline.get("legend", {}).get(field)
+                           for field in legend_fields)):
+                failures.append(f"{prefix} 网格或图例与基线不一致")
         if status != 200:
-            print(f"{prefix} {status} {elapsed:.3f}s {payload['error']['code']} · {payload['error']['message']}", flush=True)
+            error = payload["error"]
+            print(f"{prefix} {status} {elapsed:.3f}s {error['code']} · {error['message']}", flush=True)
+            if prefix not in _CLIPPED or (status, error["code"]) != (422, "grid_detection_failed"):
+                failures.append(f"{prefix} 返回意外错误 {status} {error['code']}")
             continue
         width, height = payload["columns"], payload["rows"]
         print(f"{prefix} {status} {elapsed:.3f}s {width}×{height} {payload['palette']} "
               f"legend={payload['legend']['status']}", flush=True)
         if prefix in _SCREENSHOTS:
+            kind = "截图"
             size, labels, printed = _SCREENSHOTS[prefix]
             rows = [round(size[1] * part / 8) for part in range(1, 8)]
         elif prefix in _SAMPLES:
+            kind = "拍屏"
             size, labels, printed = _SAMPLES[prefix]["size"], _SAMPLES[prefix]["labels"], ""
             rows = _SCORE_ROWS
         else:
-            print("  完整网格应被拒绝", flush=True)
+            failures.append(f"{prefix} 为缺边拍屏，应返回 422 grid_detection_failed")
             continue
         if (width, height) != size:
-            print(f"  网格尺寸应为 {size[0]}×{size[1]}", flush=True)
+            failures.append(f"{prefix} 网格尺寸应为 {size[0]}×{size[1]}，实际 {width}×{height}")
             continue
         truth = [(row, int(col), code) for row, entries in zip(rows, labels, strict=True)
                  for col, code in (pair.split(":") for pair in entries.split())]
         hit = sum(payload["codes"][row - 1][col - 1] == code for row, col, code in truth)
-        print(f"  印刷色号 {hit}/{len(truth)} ({hit / len(truth):.2%})", flush=True)
+        by_type[kind][0] += hit
+        by_type[kind][1] += len(truth)
+        comparison = ""
+        if args.baseline_port is not None and baseline_status == 200:
+            before = sum(baseline["codes"][row - 1][col - 1] == code for row, col, code in truth)
+            baseline_hits[kind] += before
+            comparison = f"（基线 {before}/{len(truth)}）"
+        print(f"  印刷色号 {hit}/{len(truth)} ({hit / len(truth):.2%}){comparison}", flush=True)
+        if "cell_ocr" in payload:
+            ocr = payload["cell_ocr"]
+            print(f"  格内 OCR {ocr['status']}，候选 {ocr['candidates']} 格 / {ocr['groups']} 组 / "
+                  f"{ocr['batches']} 批，采用 {ocr['accepted']} 格，冲突 {ocr['conflicts']} 格", flush=True)
         expected = dict(pair.split(":") for pair in printed.split())
         actual = payload["legend"]["counts"]
         if expected:
             correct = [code for code, count in actual.items() if str(count) == expected.get(code)]
+            legend_hits += len(correct)
+            legend_total += len(expected)
             missing = expected.keys() - actual.keys()
             wrong = actual.keys() - set(correct)
             print(f"  图例正确 {len(correct)}/{len(expected)}，返回 {len(actual)}，"
@@ -117,6 +158,20 @@ def main() -> None:
                 legend = item["legend"] if item["legend"] is not None else "not_found"
                 delta = item["delta"] if item["delta"] is not None else "—"
                 print(f"  {code:4s} {item['recognized']:4d} {str(legend):>9s} {delta}", flush=True)
+
+    if failures:
+        parser.exit(1, "回归失败\n" + "\n".join(failures) + "\n")
+    total = [sum(counts) for counts in zip(*by_type.values())]
+    for label, (hit, count) in (*by_type.items(), ("合计", total), ("图例", (legend_hits, legend_total))):
+        print(f"{label} {hit}/{count} ({hit / count:.2%})")
+    if args.baseline_port is not None:
+        for label, before in (*baseline_hits.items(), ("合计", sum(baseline_hits.values()))):
+            hit, count = total if label == "合计" else by_type[label]
+            print(f"{label} 基线 {before}/{count} ({before / count:.2%})，变化 {(hit - before) / count * 100:+.2f} 个百分点")
+        if baseline_hits != {"截图": 42, "拍屏": 6}:
+            parser.exit(1, "回归失败：基线应复现截图 42/127、拍屏 6/59\n")
+        if any(by_type[kind][0] < baseline_hits[kind] for kind in baseline_hits) or total[0] <= sum(baseline_hits.values()):
+            parser.exit(1, "回归失败：逐格色号命中率未达到基线比较要求\n")
 
 
 if __name__ == "__main__":
