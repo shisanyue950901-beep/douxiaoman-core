@@ -11,6 +11,7 @@ COPY core/requirements.txt ./core/requirements.txt
 # Keep the Tesseract engine from the pinned tesserocr wheel, as in the blind tests.
 RUN python -m pip install --no-cache-dir --only-binary=:all: -r core/requirements.txt
 COPY --chmod=644 core/*.py ./core/
+COPY --chmod=644 data/colorcard.mard-221.json data/LICENSE.mard-221.txt ./data/
 
 USER 65534:65534
 EXPOSE 8765
