@@ -35,6 +35,8 @@ def recognize_upload(image_bytes: bytes, palette: Palette) -> dict:
 
 命令成功返回退出码 `0`。图像解码失败、参数无效或网格证据不足时返回 `2`，标准错误包含原因。Python 网格识别失败抛出 `core.grid.GridDetectionError`，它继承 `ValueError`。网格定位要求每个方向至少恢复三条格线，拟合格距至少 6 px。格线对齐冲突、疑似边界裁切和已知尺寸冲突均可触发网格失败。OCR 降级时仍可使用通过验证的网格结果。`photo` 入口继续接受照片及目标行列数。
 
+`recognize` 在常规网格定位失败后，会尝试拍屏照片预处理。它依据两轴格线周期定位图纸，校正透视，抑制高频摩尔纹并在亮度图上做局部对比度增强。验证边界和原图覆盖后裁掉外围区域，再用配置的色卡逐格取色。若发现边缘格未完整入镜，HTTP 返回 `422 grid_detection_failed` 并提示重拍。此分支按网格边界裁切，可能裁掉网格外的独立图例。格内印刷色号可供人工复核，识别输出仍由配置的色卡决定。
+
 ## 本地 HTTP 服务
 
 在项目根目录启动。`--host` 默认为 `127.0.0.1`，端口按 `--port`、环境变量 `PORT`、`8765` 的顺序取值。服务监听前会导入 NumPy、Pillow 和 OpenCV，并实际加载 Tesseract 英文模型。任一项失败会在标准错误输出原因并以退出码 `2` 结束。
@@ -72,6 +74,8 @@ curl --noproxy '*' -fsS -F image=@pattern.png 'http://127.0.0.1:8765/core/recogn
 ## Render Docker 部署
 
 在 Render 创建 Web Service，Language 选 `Docker`，Instance Type 选 `Free`。Root Directory 留空，Docker Build Context Directory 填 `.`，Dockerfile Path 填 `./core/Dockerfile`，Health Check Path 填 `/health`。Docker Command 留空，镜像启动后监听 `0.0.0.0` 和 Render 注入的 `PORT`，并通过 `--allow-origin` 放行 `https://shisanyue950901-beep.github.io`。参见 [Render Docker 部署](https://render.com/docs/docker)、[端口绑定](https://render.com/docs/web-services#port-binding)和[健康检查](https://render.com/docs/health-checks)。
+
+拍屏预处理重部署须同时推送 `core/grid.py` 和 `core/photo.py`。现有 Dockerfile 的 `COPY core/*.py` 会收录这两个文件，沿用 `core/requirements.txt` 锁定的依赖。部署后用 `/health` 和 `POST /core/recognize` 检查健康状态及识别结果。
 
 在项目根目录执行以下命令构建和运行镜像。
 

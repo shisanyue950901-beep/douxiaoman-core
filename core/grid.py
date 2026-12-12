@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from .photo import PhotoClippedError, prepare_photo
+
 
 class GridDetectionError(ValueError):
     """图片中没有足够的证据确认网格的尺寸、边界或对齐。"""
@@ -324,13 +326,22 @@ def locate_grid(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np
     except ImportError:
         cv2 = None
 
-    if cv2 is not None:
-        rectification = _rectification(cv2, rgb)
+    rectification = _rectification(cv2, rgb) if cv2 is not None else None
+    try:
         if rectification is not None:
             transform, size = rectification
             warped = cv2.warpPerspective(rgb, transform, size, flags=cv2.INTER_CUBIC,
-                                         borderMode=cv2.BORDER_CONSTANT, borderValue=(248, 248, 248))
+                                          borderMode=cv2.BORDER_CONSTANT, borderValue=(248, 248, 248))
             x_lines, y_lines = _grid_candidates(warped, prefer_coherent=True)
             return warped, x_lines, y_lines, transform
-    x_lines, y_lines = _grid_candidates(rgb, prefer_coherent=False)
-    return rgb, x_lines, y_lines, np.eye(3)
+        x_lines, y_lines = _grid_candidates(rgb, prefer_coherent=False)
+        return rgb, x_lines, y_lines, np.eye(3)
+    except GridDetectionError:
+        if cv2 is not None:
+            try:
+                prepared = prepare_photo(cv2, rgb, rectification)
+            except PhotoClippedError as exc:
+                raise GridDetectionError(str(exc)) from exc
+            if prepared is not None:
+                return prepared
+        raise
