@@ -8,15 +8,17 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .cell_ocr import CellOCR, read_cell_codes
+from .dense_cells import read_printed
 from .grid import GridDetectionError, locate_grid
 from .legend import Legend, LegendGridEvidence, OCRUnavailableError, read_legend
+from .numbered_grid import strip_scales
 from .palette import EXAMPLE_PALETTE, Palette, Swatch
 from .screenshot import prepare_screenshot
 
 
 @dataclass(frozen=True)
 class Pattern:
-    codes: list[list[str]]
+    codes: list[list[str | None]]
     counts: dict[str, int]
 
     @property
@@ -35,13 +37,13 @@ class Pattern:
 class UncertainCell:
     row: int
     column: int
-    code: str
+    code: str | None
     confidence: float
 
 
 @dataclass(frozen=True)
 class SuspiciousCell(UncertainCell):
-    candidate_codes: list[str]
+    candidate_codes: list[str | None]
     reasons: list[str]
 
 
@@ -83,7 +85,7 @@ class Recognition(Pattern):
     review_limit: int | None
     suspicious_total: int
     status: str = "ok"
-    model_version: str = "core-review-v6"
+    model_version: str = "core-review-v7"
     cell_ocr: CellOCR = CellOCR("not_found")
 
     def to_payload(self, palette: Palette) -> dict:
@@ -111,8 +113,8 @@ def _codes(indices: np.ndarray, palette: Palette) -> list[list[str]]:
     return codes[indices].tolist()
 
 
-def _counts(codes: list[list[str]]) -> dict[str, int]:
-    return dict(sorted(Counter(code for row in codes for code in row).items()))
+def _counts(codes: list[list[str | None]]) -> dict[str, int]:
+    return dict(sorted(Counter(code for row in codes for code in row if code is not None).items()))
 
 
 def photo_to_pattern(
@@ -227,7 +229,7 @@ def _missing_hints(
 ) -> list[MissingColorHint]:
     hints = []
     surplus = np.isin(codes, [stat.code for stat in stats if stat.delta is not None and stat.delta > 0])
-    blanks = codes == blank_code if blank_code is not None else np.zeros(codes.shape, dtype=bool)
+    blanks = np.equal(codes, blank_code)
     plausible = (distances[..., 1:] <= 23) & (distances[..., 1:] - distances[..., :1] <= 12)
     for stat in stats:
         if not stat.delta or stat.delta >= 0 or stat.recognized != 0:
@@ -314,23 +316,38 @@ def recognize_pattern(
         pixels, x_lines, y_lines, transform = (
             screenshot.pixels, screenshot.x_lines, screenshot.y_lines, screenshot.transform,
         )
+    indexed = screenshot is not None and screenshot.indexed
+    if (screenshot is not None and screenshot.framed) or pixels is rgb:
+        width = len(x_lines)
+        x_lines, y_lines = strip_scales(pixels, x_lines, y_lines)
+        indexed = width != len(x_lines)
     size = (len(x_lines) - 1, len(y_lines) - 1)
     if expected_size is not None and size != expected_size:
         raise GridDetectionError(f"网格尺寸为 {size[0]}×{size[1]}，预期为 {expected_size[0]}×{expected_size[1]}，"
                                  "请重新拍摄或校正")
-    columns = _interiors(x_lines, pixels.shape[1])
-    rows = _interiors(y_lines, pixels.shape[0])
-    if anchors:
-        # 取避开格线和居中文字的四角内侧，仍使用去摩尔纹后的取色图。
-        columns = _corner_pixels(x_lines, pixels.shape[1], (0.17, 0.24, 0.31, 0.69, 0.76, 0.83))
-        rows = _corner_pixels(y_lines, pixels.shape[0], (0.14, 0.20, 0.26, 0.74, 0.80, 0.86))
-    samples, bright_samples, spread = _sample_cells(pixels, rows, columns, bool(anchors))
+    dense = None
+    if screenshot is not None and (screenshot.framed or indexed) and not anchors and blank_code is None:
+        dense = read_printed(pixels, x_lines, y_lines, screenshot.legend, palette, require_ocr, indexed)
+    if dense is not None:
+        samples = dense.samples.fill
+        bright_samples = samples
+        spread = np.zeros(samples.shape[:2])
+        if dense.closed:
+            palette = Palette(palette.name, tuple(c for c in palette.colors if c.code in dense.footer.labels))
+    else:
+        columns = _interiors(x_lines, pixels.shape[1])
+        rows = _interiors(y_lines, pixels.shape[0])
+        if anchors:
+            # 取避开格线和居中文字的四角内侧，仍使用去摩尔纹后的取色图。
+            columns = _corner_pixels(x_lines, pixels.shape[1], (0.17, 0.24, 0.31, 0.69, 0.76, 0.83))
+            rows = _corner_pixels(y_lines, pixels.shape[0], (0.14, 0.20, 0.26, 0.74, 0.80, 0.86))
+        samples, bright_samples, spread = _sample_cells(pixels, rows, columns, bool(anchors))
 
     if anchors:
         palette = _calibrate_palette(palette, samples, anchors, blank_code)
         palette_codes = {color.code for color in palette.colors}
     indices, distances = palette.nearest(samples, 3)
-    offset = _color_shift(samples, palette, indices, distances, blank_code) if not anchors else np.zeros(3)
+    offset = _color_shift(samples, palette, indices, distances, blank_code) if not anchors and dense is None else np.zeros(3)
     changed = np.zeros(samples.shape[:2], dtype=bool)
     if np.any(offset):
         samples = np.clip(samples - offset, 0, 255)
@@ -344,35 +361,44 @@ def recognize_pattern(
     eligible = visual_codes != blank_code if blank_code is not None else np.ones(visual_codes.shape, dtype=bool)
     if blank_code is not None:
         palette_codes.remove(blank_code)
-    grid_evidence = LegendGridEvidence()
-    unread_slots = []
-    legend_error = None
-    try:
-        legend_status, legend_counts = read_legend(
-            pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr, grid_evidence=grid_evidence,
-            legend_strip=screenshot.legend if screenshot is not None else None, unread=unread_slots,
-            palette_rgb={color.code: color.rgb for color in palette.colors if color.code in palette_codes},
+    if dense is not None:
+        legend_counts = dense.footer.counts
+        unread_slots = dense.footer.unread
+        legend_status = "available" if dense.closed else "partial"
+        printed, cell_ocr = dense.printed, dense.info
+    else:
+        grid_evidence = LegendGridEvidence()
+        unread_slots = []
+        legend_error = None
+        try:
+            legend_status, legend_counts = read_legend(
+                pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr, grid_evidence=grid_evidence,
+                legend_strip=screenshot.legend if screenshot is not None else None, unread=unread_slots,
+                palette_rgb={color.code: color.rgb for color in palette.colors if color.code in palette_codes},
+            )
+        except OCRUnavailableError as exc:
+            # Preserve the more specific grid OCR error when both stages lack the same engine.
+            legend_error = exc
+            legend_status, legend_counts = "unavailable", {}
+        # Keep initial swatch evidence separate. Supplemental pairs can support
+        # small print with independent stroke and corner-color evidence.
+        printed, cell_ocr = read_cell_codes(
+            rgb, pixels, x_lines, y_lines, transform, eligible, palette_codes,
+            require_ocr=require_ocr, palette=palette,
+            legend_counts=grid_evidence.counts if legend_status != "unavailable" else {},
+            legend_swatches=grid_evidence.swatches if legend_status != "unavailable" else (),
+            verified_counts=legend_counts,
         )
-    except OCRUnavailableError as exc:
-        # Preserve the more specific grid OCR error when both stages lack the same engine.
-        legend_error = exc
-        legend_status, legend_counts = "unavailable", {}
-    # Keep initial swatch evidence separate. Supplemental pairs can support
-    # small print with independent stroke and corner-color evidence.
-    printed, cell_ocr = read_cell_codes(
-        rgb, pixels, x_lines, y_lines, transform, eligible, palette_codes,
-        require_ocr=require_ocr, palette=palette,
-        legend_counts=grid_evidence.counts if legend_status != "unavailable" else {},
-        legend_swatches=grid_evidence.swatches if legend_status != "unavailable" else (),
-        verified_counts=legend_counts,
-    )
-    if legend_error is not None:
-        raise legend_error
+        if legend_error is not None:
+            raise legend_error
     selected = visual_codes.copy()
     for cell, code in printed.items():
         selected[cell] = code
     conflicts = selected != visual_codes
     cell_ocr = replace(cell_ocr, conflicts=int(conflicts.sum()))
+    if dense is not None and dense.samples.blank.any():
+        selected = selected.astype(object)
+        selected[dense.samples.blank] = None
     codes = selected.tolist()
     counts = _counts(codes)
     if blank_code is not None:
@@ -390,6 +416,9 @@ def recognize_pattern(
     )
     conflict_score = round(max(0, min(0.60, confidence_threshold - 0.001)), 3)
     confidence[conflicts] = np.minimum(confidence[conflicts], conflict_score)
+    if dense is not None:
+        confidence[dense.samples.blank] = .95
+        confidence[dense.uncertain] = np.minimum(confidence[dense.uncertain], .60)
     flagged = np.argwhere((confidence < confidence_threshold) | conflicts)
     # np.argwhere 已按行列排序。先列出证据冲突，再按分数和行列排序。
     coordinates = tuple(flagged.T)
@@ -397,7 +426,7 @@ def recognize_pattern(
     suspicious = []
     for row, column in flagged[order[:review_limit]]:
         reasons = []
-        if visual[row, column] < confidence_threshold:
+        if visual[row, column] < confidence_threshold or (dense is not None and dense.uncertain[row, column]):
             reasons.append("low_visual_confidence")
         if changed[row, column]:
             reasons.append("color_shift")

@@ -37,6 +37,10 @@ def recognize_upload(image_bytes: bytes) -> dict:
 
 命令成功返回退出码 `0`。图像解码失败、参数无效或网格证据不足时返回 `2`，标准错误包含原因。Python 网格识别失败抛出 `core.grid.GridDetectionError`，它继承 `ValueError`。网格定位要求每个方向至少恢复三条格线，拟合格距至少 6 px。格线对齐冲突、疑似边界裁切和已知尺寸冲突均可触发网格失败。OCR 降级时仍可使用通过验证的网格结果。`photo` 入口继续接受照片及目标行列数。
 
+`core-review-v7` 对有黑边的整页截图和拍屏先尝试定位四边，按外框拟合透视并保留校正后的页脚。网格内部按横纵三带独立验证格距和格数。四侧成对的灰色刻度带或可读的连续编号可用于剔除边缘坐标格。候选格距冲突时拒识。
+
+规则图例可为密格提供同页印刷字形。该路径按格内上下带估计底色，以文字极性、归一化笔画和同组样本校正小字识别。仅在全部槽位读全且印刷总数等于非空格数时，才将此路径的预测和复核候选限制在图例色号内。槽位不完整或总数不符时返回 `partial`，保留全卡回退。图例颗数来自原图，逐色差值仍需核对。Dockerfile 增加 DejaVu Sans、Liberation Sans 和 Noto Sans 字体，供本地字形核验使用。缺少某个字体时跳过对应模板。
+
 `recognize` 在常规网格定位失败后，会尝试拍屏照片预处理。它依据两轴格线周期定位图纸，校正透视，抑制高频摩尔纹并在亮度图上做局部对比度增强。验证边界和原图覆盖后裁掉外围区域，再用配置的色卡逐格取色。若发现边缘格未完整入镜，HTTP 返回 `422 grid_detection_failed` 并提示重拍。此分支按网格边界裁切，可能裁掉网格外的独立图例。
 
 格内 OCR 在已验证的网格内按底色和印刷形状连接相邻格。相近的重复域共享一张代表裁片，每批最多提交 144 个裁片。拍屏从原图投影读取小字。重复小字按亚像素网格对齐后融合，再做局部对比度增强、灰度与二值多尺度批读。弱读数可用独立识别的图例色块或格角底色佐证，部分图例仍保留完整色卡候选。含可分笔画的重复色号可回读字母与数字。底色、字宽及笔画都相近的组可以相互佐证。只有本组也读到相应的整词或分字结果时才能采纳。经组间互证补出的色号不再作为其他组的参照。可信读数用于 `codes`、`counts` 和图例差值，证据不足时沿用 RGB 匹配。与 RGB 首选冲突的格优先进可疑清单。显式 `blank_code` 由取色规则判定，空白格跳过 OCR 并排除在颗数外。
@@ -111,7 +115,7 @@ PORT=10000 python3 -B -m core.server --host 0.0.0.0 \
 ```json
 {
   "status": "ok",
-  "model_version": "core-review-v6",
+  "model_version": "core-review-v7",
   "palette": "示例自定义色卡",
   "rows": 2,
   "columns": 3,
@@ -151,6 +155,7 @@ PORT=10000 python3 -B -m core.server --host 0.0.0.0 \
 ### 色号矩阵和坐标
 
 - `codes` 和 `confidence` 均为 `[rows][columns]`，数组下标从 `0` 开始。可疑格与补格提示的 `row`、`column` 从 `1` 开始，原点在图纸左上角。置信度是 `[0,1]` 内精确到三位小数的复核评分，数值越低越需要复核。
+- 未指定 `blank_code` 和锚点时，规则印刷图中高亮且无明显文字的空格可返回 JSON `null`，不计入 `counts`。印有色号的白豆仍单独计数。调用方应先判断空格再查询色卡。显式空白色号的处理保持原样。
 - `x_lines` 和 `y_lines` 是取色平面的像素边界，长度分别为 `columns + 1` 和 `rows + 1`。对应用了 EXIF 方向的原图点左乘 `image_to_grid`，把结果的前两个分量除以第三个分量，即得取色平面坐标。原图叠加层用该矩阵的逆变换投回四个格角。
 - 前端用响应里的 `confidence_threshold` 画全量标红格，条件为 `confidence[row][column] < confidence_threshold`。默认复核区直接使用 `suspicious_cells`，清单标题可显示「共 {suspicious_total} 格，当前显示 {suspicious_cells.length} 格」。服务和 CLI 的默认值均来自 `core.recognition.DEFAULT_CONFIDENCE_THRESHOLD`。
 
@@ -160,7 +165,7 @@ PORT=10000 python3 -B -m core.server --host 0.0.0.0 \
 - `legend.status` 为 `available` 时读到了可用记录。`partial` 表示部分色块未读出，或同一色号的 OCR 读数冲突，其余已确认项可用。`not_found` 表示未找到可确认的图例记录。截图中已定位但无法确认色号和颗数配对的槽位列在 `legend.unread_slots` 中，每项含从 1 开始的图例行列 `row` 和 `column`、`code`（未确认时为 `null`）及 `status: "not_found"`。存在未读槽位时才返回这个字段。
 - Python 默认模式可返回 `unavailable`，表示候选图例区域存在而 OCR 或英文模型不可用。HTTP 服务遇到同类故障返回 `503 ocr_unavailable`。`inconsistent_codes` 仅列出差值非零的色号。
 - 截图图例按底部色块槽位读取，支持横排的同块色号和颗数、浅底色块下方颗数及深底色块内双行。补读时分开核验字母和数字。横排检查括号与位数，浅底小字检查缩窄后的多次读数，深底双行用同张图已确认的数字字形核验颗数。颗数直接读取自图例。格内 OCR 以图例初读为辅助，低清小字还可借助补读确认的色号和颗数，须有格内印刷与格角底色佐证。通用图例在网格外搜索底部或侧栏的印刷文本，支持 `F13: 112`、`B5 × 33`、`C3 17` 等写法。解析以当前色卡为准。无图例时仍可以用置信度及候选色号完成复核。
-- `cell_ocr.status` 为 `available` 时至少一格采用了印刷码。`not_found` 表示证据不足。`candidates` 是送读代表裁片覆盖的格数，`groups` 是初读的代表裁片数，`batches` 含补读在内实际提交给 Tesseract 的拼图张数。`accepted` 是采用印刷码的格数，包含由图例实测色块佐证的格子。`conflicts` 是其中与 RGB 首选不同的格数。Python 默认为可降级模式，OCR 故障以 `unavailable` 表示，`require_ocr=True` 时抛出 `OCRUnavailableError`。HTTP 返回 `503 ocr_unavailable`，CLI 以退出码 2 报错。
+- `cell_ocr.status` 为 `available` 时至少一格采用了印刷码。`not_found` 表示证据不足。`candidates` 是送读代表裁片覆盖的格数，`groups` 是初读的代表裁片数，`batches` 含补读在内实际提交给 Tesseract 的拼图张数。在同页字形匹配路径中，`groups` 为图例字形数，`candidates` 为参与比对的格数，格内未向 Tesseract 提交拼图时 `batches` 为 0。`accepted` 是采用印刷码的格数，包含由图例实测色块佐证的格子。`conflicts` 是其中与 RGB 首选不同的格数。Python 默认为可降级模式，OCR 故障以 `unavailable` 表示，`require_ocr=True` 时抛出 `OCRUnavailableError`。HTTP 返回 `503 ocr_unavailable`，CLI 以退出码 2 报错。
 - `suspicious_cells` 优先列出 `cell_ocr_conflict`，同类按置信度升序，分数相同时按行列排序。`candidate_codes` 的首项为采用的色号，随后按 RGB 距离补齐至多 3 个候选。`reasons` 还可包含 `low_visual_confidence`、`color_shift`、`legend_mismatch`。旧 `low_confidence` 返回同一批坐标、色号及分数。`suspicious_total` 统计全部低于阈值或印刷色号冲突的格子。Python 调用方可用 `review_limit=None` 读取完整清单。
 - 图例颗数大于 `0` 且网格识别颗数为 `0` 时生成 `missing_color_hints`。`candidate_cells` 根据显式空格（`blank`）或相似且过量的识别色（`color_similarity`）提供可复核位置。每色最多建议 `missing_count` 个位置，证据不足时坐标数组可为空。多个缺色提示的候选可重叠，由用户确认后编辑。
 

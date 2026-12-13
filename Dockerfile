@@ -5,6 +5,7 @@ ENV TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata \
     OPENBLAS_NUM_THREADS=1
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng=1:4.1.0-2 \
+        fonts-dejavu-core fonts-liberation fonts-noto-core \
     && printf '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2  %s/eng.traineddata\n' "$TESSDATA_PREFIX" | sha256sum -c - \
     && rm -rf /var/lib/apt/lists/*
 

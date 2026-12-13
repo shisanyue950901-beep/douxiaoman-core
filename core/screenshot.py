@@ -4,7 +4,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .framed_grid import framed_grid
 from .grid import GridDetectionError, _grid_candidates
+from .numbered_grid import gray_scales
 from .photo import _axis_extent, _axis_periods, _phase_contrast
 
 
@@ -15,6 +17,8 @@ class Screenshot:
     y_lines: np.ndarray
     transform: np.ndarray
     legend: np.ndarray
+    framed: bool = False
+    indexed: bool = False
 
 
 def _page_rows(rgb: np.ndarray) -> tuple[int, int] | None:
@@ -94,14 +98,25 @@ def _screenshot_grid(cv, gray: np.ndarray) -> tuple[np.ndarray, np.ndarray] | No
 
 
 def prepare_screenshot(rgb: np.ndarray) -> Screenshot | None:
-    bounds = _page_rows(rgb)
-    if bounds is None:
-        return None
     try:
         import cv2 as cv
     except ImportError:
         return None
 
+    # A tilted display can have bright slivers and moiré in both black bars.
+    # Try the page's own frame before imposing horizontal screenshot bounds.
+    h, w = rgb.shape[:2]
+    if (min(h, w) >= 160 and
+            all(np.median(rgb[row, ::4]) < 60 for row in (h//24, h-1-h//24))):
+        scales = gray_scales(cv, rgb)
+        if scales is not None:
+            return Screenshot(*scales, indexed=True)
+        framed = framed_grid(cv, rgb)
+        if framed is not None:
+            return Screenshot(*framed, framed=True)
+    bounds = _page_rows(rgb)
+    if bounds is None:
+        return None
     page_top, page_bottom = bounds
     page = rgb[page_top:page_bottom]
     height, width = page.shape[:2]
