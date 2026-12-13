@@ -21,10 +21,14 @@ from core.server import RecognitionHandler
 
 
 CARD = {c.code: c.rgb for c in load_palette("mard-221").colors}
-HANFU_SAMPLE = (
-    Path(__file__).resolve().parent.parent
-    / "docs/真实样本/2F200998-B2B5-4716-A96A-4FA3179DF9E2-photo-0B2A99BF-910D-43C8-BAA8-89F5499A11F7.jpg"
-)
+REAL_SAMPLES = Path(__file__).resolve().parent.parent / "docs/真实样本"
+HANFU_SAMPLE = REAL_SAMPLES / "2F200998-B2B5-4716-A96A-4FA3179DF9E2-photo-0B2A99BF-910D-43C8-BAA8-89F5499A11F7.jpg"
+PORTRAIT_R2_SAMPLES = {
+    "396EAA55": REAL_SAMPLES / "396EAA55-7247-4752-BAE0-0A95E15AFD09-photo-FDBA6F21-F869-499C-B7FA-32BB16DE646A.jpg",
+    "5018DC73": REAL_SAMPLES / "5018DC73-8679-42A1-9463-DCC1B15F84B7-photo-B4C519E7-6DB1-4596-A561-E4C2F2C958A7.jpg",
+    "FB4F8CDA": REAL_SAMPLES / "FB4F8CDA-42FF-4F17-A5A5-B04F4EE567F6-photo-09338282-9240-426A-8598-E7544BE3E229.jpg",
+    "2A2F2365": REAL_SAMPLES / "2A2F2365-32A5-4762-9E19-BEE82F206C69-photo-A5742538-CA2F-441C-9DD9-93551F456FEC.jpg",
+}
 
 
 class ConvertTests(unittest.TestCase):
@@ -257,6 +261,44 @@ class ConvertTests(unittest.TestCase):
         bad_portrait = sum(auto["counts"].get(c, 0) for c in ("H4", "H3", "E23", "H23", "H20", "M15"))
         self.assertGreater(bad_general, 1000)
         self.assertLess(bad_portrait, 120)
+
+    def test_portrait_r2_trigger_wide_scene_no_miscrop_and_facial_details(self):
+        missing = [k for k, p in PORTRAIT_R2_SAMPLES.items() if not p.exists()]
+        if missing:
+            self.skipTest(f"缺少第二轮人像样本: {missing}")
+
+        palette = load_palette("mard-221")
+        lab_map = {c.code: _rgb_to_lab([c.rgb])[0] for c in palette.colors}
+
+        for tag, path in PORTRAIT_R2_SAMPLES.items():
+            with self.subTest(sample=tag), Image.open(path) as image:
+                auto = convert_image(image, size=104, max_colors=32)
+                explicit = convert_image(image, size=104, max_colors=32, mode="portrait")
+            self.check_counts(auto)
+            self.assertEqual(auto, explicit)
+            self.assertEqual(auto["conversion"]["mode"], "portrait")
+            self.assertEqual(auto["conversion"]["background_method"], "grabcut")
+            self.assertTrue(all(a < b for a, b in zip(auto["x_lines"], auto["x_lines"][1:])))
+            self.assertTrue(all(a < b for a, b in zip(auto["y_lines"], auto["y_lines"][1:])))
+
+            if tag in ("396EAA55", "FB4F8CDA"):
+                # 镜面场景与全身场景不应强行半身裁切，并保持完整纵向构图。
+                self.assertNotIn("crop_box", auto["conversion"])
+                non_blank_rows = [r for r, row in enumerate(auto["codes"]) if any(c != BLANK for c in row)]
+                self.assertGreaterEqual(non_blank_rows[-1] - non_blank_rows[0] + 1, 95)
+            else:
+                self.assertIn("crop_box", auto["conversion"])
+
+            if tag == "2A2F2365":
+                # 手机截图底部纯黑工具栏不应被误保留为大块黑底横条。
+                bottom_black = sum(1 for row in auto["codes"][-4:] for c in row if c in ("H7", "H6"))
+                self.assertLess(bottom_black, 12)
+
+            # 五官色阶：需同时保留暗眼/发色与暖红唇色。
+            has_dark = any(lab_map[c][0] < 32.0 for c in auto["counts"])
+            has_lip_tone = any(lab_map[c][1] >= 12.0 and lab_map[c][0] >= 35.0 for c in auto["counts"])
+            self.assertTrue(has_dark, f"{tag} 缺少深色眼眉/发色")
+            self.assertTrue(has_lip_tone, f"{tag} 缺少红润唇色阶")
 
 
 class ConversionHTTPTests(unittest.TestCase):

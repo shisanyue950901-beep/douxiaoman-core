@@ -168,8 +168,41 @@ def _refine_edge(rgba: Image.Image, mask: np.ndarray) -> Image.Image:
     return Image.fromarray(clean)
 
 
-def _detect_portrait_face(image: Image.Image, explicit: bool = False) -> tuple[float, float, float, float] | None:
-    """在实景人像上检测主脸包围盒 (x, y, w, h)，坐标对应 EXIF 校正后的原图。"""
+def _find_face_eyes(eye_det: cv2.CascadeClassifier, eye_glass_det: cv2.CascadeClassifier,
+                    plane: np.ndarray, fx: int, fy: int, fw: int, fh: int) -> list[tuple[int, int, int, int]]:
+    """在检测到的人脸上半区定位左右双眼框，最多返回左右各一。"""
+    uh = max(12, int(fh * 0.62))
+    upper = plane[fy:fy + uh, fx:fx + fw]
+    min_eye = (max(8, int(fw * 0.10)), max(8, int(fh * 0.08)))
+    eyes = eye_det.detectMultiScale(upper, scaleFactor=1.08, minNeighbors=3, minSize=min_eye) if not eye_det.empty() else ()
+    if len(eyes) < 2 and not eye_glass_det.empty():
+        alt_eyes = eye_glass_det.detectMultiScale(upper, scaleFactor=1.08, minNeighbors=3, minSize=min_eye)
+        if len(alt_eyes) > len(eyes):
+            eyes = alt_eyes
+    left_best = right_best = None
+    for ex, ey, ew, eh in eyes:
+        ecx = (ex + ew * 0.5) / fw
+        ecy = (ey + eh * 0.5) / fh
+        if not (0.16 <= ecy <= 0.56 and 0.10 <= ecx <= 0.90 and ew <= fw * 0.42 and eh <= fh * 0.32):
+            continue
+        if ecx < 0.48:
+            dist = abs(ecx - 0.30) + abs(ecy - 0.36)
+            if left_best is None or dist < left_best[0]:
+                left_best = (dist, (fx + int(ex), fy + int(ey), int(ew), int(eh)))
+        elif ecx > 0.52:
+            dist = abs(ecx - 0.70) + abs(ecy - 0.36)
+            if right_best is None or dist < right_best[0]:
+                right_best = (dist, (fx + int(ex), fy + int(ey), int(ew), int(eh)))
+    found = []
+    if left_best is not None:
+        found.append(left_best[1])
+    if right_best is not None:
+        found.append(right_best[1])
+    return found
+
+
+def _detect_portrait_meta(image: Image.Image, explicit: bool = False):
+    """在实景人像上检测主脸包围盒、头部倾角与双眼位置，坐标对应 EXIF 校正后的原图。"""
     w, h = image.size
     if min(w, h) < 96:
         return None
@@ -194,31 +227,67 @@ def _detect_portrait_face(image: Image.Image, explicit: bool = False) -> tuple[f
         if spread < 20.0 and float(smooth.mean()) > 0.35:
             return None
 
-    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-    ycrcb = cv2.cvtColor(arr, cv2.COLOR_RGB2YCrCb)
     haars = getattr(getattr(cv2, "data", None), "haarcascades", "")
     if not haars:
         return None
-    # 先跑高精度主路径（auto 与 portrait 共用，保证两者在同一清晰人像上逐字节一致），
-    # 显式 portrait 未检出时再逐级放宽到直方图均衡与备选级联。
-    attempts = [("haarcascade_frontalface_alt2.xml", gray, 5, 0.16, 0.40)]
+    cascades = {}
+    eye_det = cv2.CascadeClassifier(haars + "haarcascade_eye.xml")
+    eye_glass_det = cv2.CascadeClassifier(haars + "haarcascade_eye_tree_eyeglasses.xml")
+    clahe_op = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+
+    # 主路径在 auto 与显式 portrait 间共用，确保两者在同一清晰人像上逐字节一致：
+    # 正立灰度 -> 正立 CLAHE（暗光） -> ±16° 倾斜灰度/CLAHE（歪头/全身/镜面，须眼部二次核验防误触）。
+    stages = [
+        ("haarcascade_frontalface_alt2.xml", 0, "gray", 5, 0.16, 0.40, False),
+        ("haarcascade_frontalface_alt2.xml", 0, "clahe", 5, 0.14, 0.40, True),
+        ("haarcascade_frontalface_alt2.xml", -16, "gray", 5, 0.14, 0.40, True),
+        ("haarcascade_frontalface_alt2.xml", 16, "gray", 5, 0.14, 0.40, True),
+        ("haarcascade_frontalface_alt2.xml", -16, "clahe", 5, 0.14, 0.40, True),
+        ("haarcascade_frontalface_alt2.xml", 16, "clahe", 5, 0.14, 0.40, True),
+    ]
     if explicit:
-        gray_eq = cv2.equalizeHist(gray)
-        attempts.extend([
-            ("haarcascade_frontalface_alt2.xml", gray_eq, 4, 0.10, 0.22),
-            ("haarcascade_frontalface_alt.xml", gray, 4, 0.10, 0.22),
-            ("haarcascade_frontalface_alt.xml", gray_eq, 4, 0.10, 0.22),
-            ("haarcascade_frontalface_default.xml", gray, 4, 0.10, 0.22),
+        stages.extend([
+            ("haarcascade_frontalface_alt2.xml", 0, "eq", 4, 0.10, 0.22, False),
+            ("haarcascade_frontalface_alt.xml", 0, "gray", 4, 0.10, 0.22, False),
+            ("haarcascade_frontalface_alt.xml", 0, "eq", 4, 0.10, 0.22, False),
+            ("haarcascade_frontalface_default.xml", 0, "gray", 4, 0.10, 0.22, False),
+            ("haarcascade_frontalface_alt.xml", -16, "clahe", 4, 0.10, 0.22, False),
+            ("haarcascade_frontalface_alt.xml", 16, "clahe", 4, 0.10, 0.22, False),
         ])
 
-    best = None
-    for xml, plane, min_neighbors, min_ratio, min_skin in attempts:
-        detector = cv2.CascadeClassifier(haars + xml)
+    rotated_cache = {}
+    for xml, angle, mode_plane, min_neighbors, min_ratio, min_skin, need_eye in stages:
+        detector = cascades.get(xml)
+        if detector is None:
+            detector = cv2.CascadeClassifier(haars + xml)
+            cascades[xml] = detector
         if detector.empty():
             continue
+        if angle not in rotated_cache:
+            if angle == 0:
+                rarr, inv_m = arr, None
+            else:
+                mat = cv2.getRotationMatrix2D((sw / 2.0, sh / 2.0), angle, 1.0)
+                rarr = cv2.warpAffine(arr, mat, (sw, sh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                inv_m = cv2.invertAffineTransform(mat)
+            rgray = cv2.cvtColor(rarr, cv2.COLOR_RGB2GRAY)
+            rycrcb = cv2.cvtColor(rarr, cv2.COLOR_RGB2YCrCb)
+            rotated_cache[angle] = {"gray": rgray, "ycrcb": rycrcb, "inv_m": inv_m}
+        entry = rotated_cache[angle]
+        rgray = entry["gray"]
+        if mode_plane not in entry:
+            if mode_plane == "clahe":
+                entry["clahe"] = clahe_op.apply(rgray)
+            elif mode_plane == "eq":
+                entry["eq"] = cv2.equalizeHist(rgray)
+        plane = entry[mode_plane]
+        ycrcb = entry["ycrcb"]
+        inv_m = entry["inv_m"]
+
         min_side = max(24, int(min(sw, sh) * min_ratio))
         faces = detector.detectMultiScale(plane, scaleFactor=1.08, minNeighbors=min_neighbors,
                                           minSize=(min_side, min_side))
+        best = None
         for fx, fy, fw, fh in faces:
             roi = ycrcb[fy:fy + fh, fx:fx + fw]
             # 兼容冷光/阴天欠曝肤色的宽松 YCrCb 肤色区间，剔除纯图案误检。
@@ -229,18 +298,52 @@ def _detect_portrait_face(image: Image.Image, explicit: bool = False) -> tuple[f
             if skin_ratio < min_skin:
                 continue
             # 排除高对比网格/印刷图误检：真人脸部有平滑肤色而非极端单色块。
-            roi_gray = gray[fy:fy + fh, fx:fx + fw]
-            if float(roi_gray.std()) < 10.0:
+            if float(rgray[fy:fy + fh, fx:fx + fw].std()) < 10.0:
                 continue
-            cx_norm = (fx + fw * 0.5) / sw
-            cy_norm = (fy + fh * 0.5) / sh
-            dist = float(np.hypot(cx_norm - 0.5, cy_norm - 0.42))
-            score = (fw * fh) / (sw * sh) * (1.2 - 0.5 * dist) * (0.5 + skin_ratio)
+            if "clahe" not in entry:
+                entry["clahe"] = clahe_op.apply(rgray)
+            eyes = _find_face_eyes(eye_det, eye_glass_det, entry["clahe"], int(fx), int(fy), int(fw), int(fh))
+            if need_eye and len(eyes) < 1:
+                continue
+            cx, cy = fx + fw * 0.5, fy + fh * 0.5
+            if inv_m is not None:
+                ocx = float(inv_m[0, 0] * cx + inv_m[0, 1] * cy + inv_m[0, 2])
+                ocy = float(inv_m[1, 0] * cx + inv_m[1, 1] * cy + inv_m[1, 2])
+            else:
+                ocx, ocy = float(cx), float(cy)
+            dist = float(np.hypot(ocx / sw - 0.5, ocy / sh - 0.42))
+            # 居中大脸加权，镜面场景优先锁定中央主体真脸而非两侧小倒影。
+            center_w = max(0.25, 1.25 - 0.8 * dist)
+            eye_w = 1.0 + 0.15 * min(2, len(eyes))
+            score = (fw * fh) / (sw * sh) * center_w * (0.5 + skin_ratio) * eye_w
+            mapped_eyes = []
+            for ex, ey, ew, eh in eyes:
+                ecx, ecy = ex + ew * 0.5, ey + eh * 0.5
+                if inv_m is not None:
+                    oecx = float(inv_m[0, 0] * ecx + inv_m[0, 1] * ecy + inv_m[0, 2])
+                    oecy = float(inv_m[1, 0] * ecx + inv_m[1, 1] * ecy + inv_m[1, 2])
+                else:
+                    oecx, oecy = float(ecx), float(ecy)
+                mapped_eyes.append((oecx / scale, oecy / scale, ew / scale, eh / scale))
+            face_box = ((ocx - fw * 0.5) / scale, (ocy - fh * 0.5) / scale, fw / scale, fh / scale)
             if best is None or score > best[0]:
-                best = (score, (fx / scale, fy / scale, fw / scale, fh / scale))
+                best = (score, (face_box, float(angle), mapped_eyes))
         if best is not None:
-            break
-    return best[1] if best is not None else None
+            return best[1]
+    return None
+
+
+def _detect_portrait_face(image: Image.Image, explicit: bool = False) -> tuple[float, float, float, float] | None:
+    """在实景人像上检测主脸包围盒 (x, y, w, h)，坐标对应 EXIF 校正后的原图。"""
+    meta = _detect_portrait_meta(image, explicit=explicit)
+    return meta[0] if meta is not None else None
+
+
+def _is_wide_portrait(size: tuple[int, int], face: tuple[float, float, float, float]) -> bool:
+    """判断是否为全身或广角/镜面构图：脸宽占比小且头顶已近画面上沿，不应强行半身裁切。"""
+    w, h = size
+    _, fy, fw, _ = face
+    return (fw / max(1, w) < 0.30) and (fy / max(1, h) < 0.18)
 
 
 def _portrait_crop_box(size: tuple[int, int], face: tuple[float, float, float, float],
@@ -263,8 +366,9 @@ def _portrait_crop_box(size: tuple[int, int], face: tuple[float, float, float, f
     return left, top, right, bottom
 
 
-def _portrait_cutout(rgb: np.ndarray, face: tuple[float, float, float, float]) -> tuple[np.ndarray, str]:
-    """结合人脸解剖先验与 GrabCut 分离复杂背景人像。"""
+def _portrait_cutout(rgb: np.ndarray, face: tuple[float, float, float, float],
+                     wide_scene: bool = False) -> tuple[np.ndarray, str]:
+    """结合人脸解剖先验与 GrabCut 分离复杂背景人像，兼容半身与镜面/全身构图。"""
     wh, ww = rgb.shape[:2]
     fx, fy, fw, fh = face
     cx, cy = fx + fw * 0.5, fy + fh * 0.5
@@ -275,32 +379,53 @@ def _portrait_cutout(rgb: np.ndarray, face: tuple[float, float, float, float]) -
     # 1. 头顶发量与平滑肩胸轮廓作为可能前景，不设尖锐拐角。
     head_el = ((xx - cx) / (0.86 * fw)) ** 2 + ((yy - (cy - 0.14 * fh)) / (0.78 * fh)) ** 2 <= 1.0
     t_body = np.clip((yy - (cy + 0.10 * fh)) / max(1.0, wh - (cy + 0.10 * fh)), 0.0, 1.0)
-    body_half_w = (0.76 + 0.45 * (t_body ** 0.75)) * fw
+    body_half_w = ((0.85 + 0.65 * (t_body ** 0.75)) if wide_scene else (0.76 + 0.45 * (t_body ** 0.75))) * fw
     body_env = (yy >= cy + 0.10 * fh) & (np.abs(xx - cx) <= body_half_w)
     seeds[head_el | body_env] = cv2.GC_PR_FGD
 
-    # 2. 头肩外包络以外、顶部留白与高饱和上方杂物（如红灯笼）设为确定背景。
+    # 2. 确定背景约束：半身人像用头肩外包络；镜面/全身构图放宽下半身避免误裁肢体，同时压制两侧镜面与底角杂景。
     outer_head = ((xx - cx) / (1.14 * fw)) ** 2 + ((yy - (cy - 0.12 * fh)) / (0.94 * fh)) ** 2 <= 1.0
-    outer_body_half_w = (1.06 + 0.36 * (t_body ** 0.75)) * fw
-    outer_body = (yy >= cy + 0.10 * fh) & (np.abs(xx - cx) <= outer_body_half_w)
     top_strip = yy < max(3.0, fy - 0.62 * fh)
-    seeds[~(outer_head | outer_body) | top_strip] = cv2.GC_BGD
+    if wide_scene:
+        upper_bg = (yy < fy + 1.05 * fh) & (~outer_head)
+        mid_side_bg = (yy < fy + 1.95 * fh) & (np.abs(xx - cx) > 1.28 * fw)
+        bot_corner = (yy >= wh * 0.86) & ((xx < ww * 0.13) | (xx >= ww * 0.87)) & (lab8[:, :, 0] < 78)
+        above_wall = (yy < fy - 0.28 * fh) & (lab8[:, :, 0] > 42) & (lab8[:, :, 2] > 134)
+        seeds[upper_bg | mid_side_bg | bot_corner | above_wall | top_strip] = cv2.GC_BGD
+    else:
+        outer_body_half_w = (1.06 + 0.36 * (t_body ** 0.75)) * fw
+        outer_body = (yy >= cy + 0.10 * fh) & (np.abs(xx - cx) <= outer_body_half_w)
+        seeds[~(outer_head | outer_body) | top_strip] = cv2.GC_BGD
 
+    # 高饱和上方杂物（如头顶红灯笼）仅限下颌以上区域，避免误伤颈部红围巾/领饰。
     inner_head = ((xx - cx) / (0.62 * fw)) ** 2 + ((yy - (cy - 0.12 * fh)) / (0.64 * fh)) ** 2 <= 1.0
-    sat_upper = (yy < fy + 0.95 * fh) & (~inner_head) & (lab8[:, :, 1] > 144) & (lab8[:, :, 2] > 130)
-    sat_upper = (cv2.dilate(sat_upper.astype(np.uint8), np.ones((7, 7), np.uint8)) != 0) & (yy < fy + 0.95 * fh) & (~inner_head)
+    sat_upper = (yy < fy + 0.35 * fh) & (~inner_head) & (lab8[:, :, 1] > 144) & (lab8[:, :, 2] > 130)
+    sat_upper = (cv2.dilate(sat_upper.astype(np.uint8), np.ones((7, 7), np.uint8)) != 0) & (yy < fy + 0.35 * fh) & (~inner_head)
     seeds[sat_upper] = cv2.GC_BGD
 
     edge_w = max(8, int(ww * 0.05))
     side_margin = (xx < edge_w) | (xx >= ww - edge_w)
     seeds[side_margin & (yy >= fy + 0.9 * fh) & (yy < wh - 16) & (seeds == cv2.GC_PR_FGD)] = cv2.GC_PR_BGD
 
+    # 识别手机截图底部的纯黑工具栏并排除出前景。
+    row_l_med = np.median(lab8[:, :, 0], axis=1)
+    row_c_med = np.median(np.hypot(lab8[:, :, 1] - 128.0, lab8[:, :, 2] - 128.0), axis=1)
+    ui_bottom = wh
+    for r in range(wh - 1, max(int(wh * 0.80), int(fy + fh)), -1):
+        if row_l_med[r] < 22.0 and row_c_med[r] < 4.0:
+            ui_bottom = r
+        else:
+            break
+    if ui_bottom <= wh - max(8, int(wh * 0.04)):
+        seeds[ui_bottom:, :] = cv2.GC_BGD
+
     # 3. 脸芯、颈胸中轴与额前发际作为确定前景锚点，确保暗发与暗背景区分。
     face_fg = ((xx - cx) / (0.35 * fw)) ** 2 + ((yy - (cy + 0.04 * fh)) / (0.42 * fh)) ** 2 <= 1.0
     neck_fg = (yy >= fy + 0.85 * fh) & (yy <= fy + 1.35 * fh) & (np.abs(xx - cx) <= 0.24 * fw)
-    chest_fg = (yy >= fy + 1.30 * fh) & (yy <= wh - 4) & (np.abs(xx - cx) <= 0.52 * fw)
+    chest_end = min(ui_bottom - 4, int(fy + 3.2 * fh)) if wide_scene else min(ui_bottom - 4, wh - 4)
+    chest_fg = (yy >= fy + 1.30 * fh) & (yy <= chest_end) & (np.abs(xx - cx) <= (0.45 if wide_scene else 0.52) * fw)
     crown_zone = ((xx - cx) / (0.38 * fw)) ** 2 + ((yy - (fy - 0.18 * fh)) / (0.16 * fh)) ** 2 <= 1.0
-    crown_fg = crown_zone & (lab8[:, :, 0] < 120) & (lab8[:, :, 1] < 138) & (~sat_upper)
+    crown_fg = crown_zone & (lab8[:, :, 0] < 115) & (lab8[:, :, 1] < 138) & (lab8[:, :, 2] <= 135) & (~sat_upper)
     seeds[face_fg | neck_fg | chest_fg | crown_fg] = cv2.GC_FGD
 
     fg_cnt = np.count_nonzero((seeds == cv2.GC_FGD) | (seeds == cv2.GC_PR_FGD))
@@ -340,16 +465,24 @@ def _subject(image: Image.Image, background: str, denoise: bool,
     oriented = ImageOps.exif_transpose(image)
     original_size = oriented.size
     face = None
+    roll_deg = 0.0
+    eyes: list[tuple[float, float, float, float]] = []
     if portrait_mode in ("auto", "portrait"):
-        face = _detect_portrait_face(oriented, explicit=(portrait_mode == "portrait"))
+        meta = _detect_portrait_meta(oriented, explicit=(portrait_mode == "portrait"))
+        if meta is not None:
+            face, roll_deg, eyes = meta
     portrait_active = (portrait_mode == "portrait") or (face is not None)
 
     crop_box = None
+    wide_scene = False
     work_source = oriented
     if portrait_active and face is not None:
-        crop_box = _portrait_crop_box(original_size, face, columns, rows)
-        work_source = oriented.crop(crop_box)
-        face = (face[0] - crop_box[0], face[1] - crop_box[1], face[2], face[3])
+        wide_scene = _is_wide_portrait(original_size, face)
+        if not wide_scene:
+            crop_box = _portrait_crop_box(original_size, face, columns, rows)
+            work_source = oriented.crop(crop_box)
+            face = (face[0] - crop_box[0], face[1] - crop_box[1], face[2], face[3])
+            eyes = [(ex - crop_box[0], ey - crop_box[1], ew, eh) for ex, ey, ew, eh in eyes]
 
     source_size = work_source.size
     rgba = work_source.convert("RGBA")
@@ -357,10 +490,12 @@ def _subject(image: Image.Image, background: str, denoise: bool,
     if face is not None:
         rsx, rsy = rgba.width / source_size[0], rgba.height / source_size[1]
         face = (face[0] * rsx, face[1] * rsy, face[2] * rsx, face[3] * rsy)
+        eyes = [(ex * rsx, ey * rsy, ew * rsx, eh * rsy) for ex, ey, ew, eh in eyes]
+    portrait_meta = (face, roll_deg, eyes, wide_scene) if face is not None else None
 
     alpha = rgba.getchannel("A")
     if background == "keep":
-        return rgba, source_size, "keep", portrait_active, face, crop_box
+        return rgba, source_size, "keep", portrait_active, portrait_meta, crop_box
     if alpha.getextrema()[0] < 128:
         method = "alpha"
         mask = np.asarray(alpha) >= 128
@@ -371,13 +506,13 @@ def _subject(image: Image.Image, background: str, denoise: bool,
         if portrait_active and face is not None:
             sx, sy = small.width / rgba.width, small.height / rgba.height
             small_face = (face[0] * sx, face[1] * sy, face[2] * sx, face[3] * sy)
-            mask, method = _portrait_cutout(np.asarray(small), small_face)
+            mask, method = _portrait_cutout(np.asarray(small), small_face, wide_scene=wide_scene)
         else:
             mask, method = _cutout(np.asarray(small))
         if not mask.any() or mask.all():
             if background == "remove":
                 raise SubjectNotFound("无法区分主体和背景，请换图、上传透明底图或使用 keep")
-            return rgba, source_size, "fallback_keep", portrait_active, face, crop_box
+            return rgba, source_size, "fallback_keep", portrait_active, portrait_meta, crop_box
     if denoise:
         mask = _despeckle(mask)
         if method == "grabcut":
@@ -394,12 +529,12 @@ def _subject(image: Image.Image, background: str, denoise: bool,
         rgba.putalpha(Image.fromarray(np.where(fringe, np.asarray(alpha), 0).astype(np.uint8)))
     else:
         rgba = _refine_edge(rgba, mask)
-    return rgba, source_size, method, portrait_active, face, crop_box
+    return rgba, source_size, method, portrait_active, portrait_meta, crop_box
 
 
 def _pixelate(image: Image.Image, options: dict):
     columns, rows = options["columns"], options["rows"]
-    canvas, (source_w, source_h), method, portrait_active, face, crop_box = _subject(
+    canvas, (source_w, source_h), method, portrait_active, portrait_meta, crop_box = _subject(
         image, options["background"], options["denoise"], options["mode"], columns, rows
     )
     if method.endswith("keep"):
@@ -414,7 +549,28 @@ def _pixelate(image: Image.Image, options: dict):
     w = max(1, round((right - x) * scale))
     h = max(1, round((bottom - y) * scale))
     left, top = (columns - w) // 2, (rows - h) // 2
-    lab, coverage = _sample(canvas.crop((x, y, right, bottom)), w, h)
+
+    sub_portrait = None
+    grid_portrait = None
+    if portrait_active and portrait_meta is not None:
+        face, roll_deg, eyes, wide_scene = portrait_meta
+        sub_face = (
+            (face[0] - x) * w / (right - x),
+            (face[1] - y) * h / (bottom - y),
+            face[2] * w / (right - x),
+            face[3] * h / (bottom - y),
+        )
+        sub_eyes = [
+            ((ex - x) * w / (right - x), (ey - y) * h / (bottom - y),
+             ew * w / (right - x), eh * h / (bottom - y))
+            for ex, ey, ew, eh in eyes
+        ]
+        sub_portrait = (sub_face, roll_deg, sub_eyes)
+        grid_face = (left + sub_face[0], top + sub_face[1], sub_face[2], sub_face[3])
+        grid_eyes = [(left + ex, top + ey, ew, eh) for ex, ey, ew, eh in sub_eyes]
+        grid_portrait = (grid_face, roll_deg, grid_eyes, wide_scene)
+
+    lab, coverage = _sample(canvas.crop((x, y, right, bottom)), w, h, portrait_meta=sub_portrait)
     pixels = np.zeros((rows, columns, 3), np.float32)
     pixels[top:top + h, left:left + w] = lab
     visible = np.zeros((rows, columns), bool)
@@ -431,23 +587,124 @@ def _pixelate(image: Image.Image, options: dict):
     if not visible.any():
         raise SubjectNotFound("当前尺寸下没有可拼的主体，请增大尺寸或检查透明度")
 
-    grid_face = None
-    if face is not None:
-        grid_face = (
-            left + (face[0] - x) * w / (right - x),
-            top + (face[1] - y) * h / (bottom - y),
-            face[2] * w / (right - x),
-            face[3] * h / (bottom - y),
-        )
-
     # 让校对页仍可回到 EXIF 校正后的原图取色。留白格的边界可以在原图外。
     crop_x0, crop_y0 = (crop_box[0], crop_box[1]) if crop_box is not None else (0, 0)
     x_lines = crop_x0 + (x + (np.arange(columns + 1) - left) * (right - x) / w) * source_w / canvas.width
     y_lines = crop_y0 + (y + (np.arange(rows + 1) - top) * (bottom - y) / h) * source_h / canvas.height
-    return pixels, visible, x_lines.tolist(), y_lines.tolist(), method, portrait_active, grid_face, crop_box
+    return pixels, visible, x_lines.tolist(), y_lines.tolist(), method, portrait_active, grid_portrait, crop_box
 
 
-def _sample(image: Image.Image, w: int, h: int) -> tuple[np.ndarray, np.ndarray]:
+def _portrait_face_rois(rows: int, cols: int, grid_face: tuple[float, float, float, float],
+                        roll_deg: float, grid_eyes: list[tuple[float, float, float, float]]):
+    """按人脸框、倾角及检测双眼生成网格坐标下的脸部、眼眉、眼仁、唇部与鼻翼 ROI。"""
+    gfx, gfy, gfw, gfh = grid_face
+    gcx, gcy = gfx + gfw * 0.5, gfy + gfh * 0.5
+    gy, gx = np.mgrid[0:rows, 0:cols].astype(np.float32)
+    dx, dy = gx - gcx, gy - gcy
+    if roll_deg:
+        rad = np.radians(roll_deg)
+        ca, sa = float(np.cos(rad)), float(np.sin(rad))
+        u = (ca * dx + sa * dy) / max(1.0, gfw)
+        v = (-sa * dx + ca * dy) / max(1.0, gfh)
+    else:
+        u = dx / max(1.0, gfw)
+        v = dy / max(1.0, gfh)
+
+    in_face = (u / 0.48) ** 2 + ((v - 0.03) / 0.55) ** 2 <= 1.0
+    eye_roi = (np.abs(u) <= 0.42) & (v >= -0.32) & (v <= 0.04)
+    eye_strict = (np.abs(u) <= 0.39) & (np.abs(u) >= 0.08) & (v >= -0.20) & (v <= -0.01)
+    if grid_eyes:
+        det_eye = np.zeros((rows, cols), bool)
+        det_strict = np.zeros((rows, cols), bool)
+        for ecx, ecy, ew, eh in grid_eyes:
+            det_eye |= ((gx - ecx) / max(1.6, 0.48 * ew)) ** 2 + ((gy - ecy) / max(1.3, 0.42 * eh)) ** 2 <= 1.0
+            det_strict |= ((gx - ecx) / max(1.3, 0.38 * ew)) ** 2 + ((gy - ecy) / max(1.0, 0.30 * eh)) ** 2 <= 1.0
+        eye_strict |= det_strict & in_face & (v <= 0.02) & (np.abs(u) >= 0.08)
+        eye_roi |= det_eye & in_face & (v <= 0.08)
+    lip_roi = (np.abs(u) <= 0.27) & (v >= 0.14) & (v <= 0.44)
+    nose_roi = (np.abs(u) <= 0.14) & (v >= 0.00) & (v <= 0.20)
+    return in_face, eye_roi & in_face, eye_strict & in_face, lip_roi & in_face, nose_roi & in_face
+
+
+def _emphasize_portrait_face(mean: np.ndarray, weight: np.ndarray, lab: np.ndarray,
+                             alpha: np.ndarray, portrait_meta):
+    """脸部区域加权子格采样：保留眼线/瞳仁/眉毛/唇线与鼻孔细描边，平滑脸颊保持均值。"""
+    h, w = weight.shape
+    grid_face, roll_deg, grid_eyes = portrait_meta
+    in_face, eye_roi, eye_strict, lip_roi, nose_roi = _portrait_face_rois(h, w, grid_face, roll_deg, grid_eyes)
+    valid = weight >= 0.42
+    face_cells = in_face & valid
+    if not face_cells.any():
+        return
+
+    ref = cv2.medianBlur(mean.astype(np.float32), 5)
+    skin_ref = face_cells & (~eye_roi) & (~lip_roi)
+    if int(skin_ref.sum()) >= 8:
+        skin_l = float(np.percentile(mean[skin_ref, 0], 60))
+        skin_l_p20 = float(np.percentile(mean[skin_ref, 0], 20))
+        skin_a = float(np.median(mean[skin_ref, 1]))
+    else:
+        skin_l, skin_l_p20, skin_a = 60.0, 48.0, 10.0
+
+    # 按当前脸部肤色明度自适应暗部与反差阈值，兼容暗光室内与正常亮光人像。
+    dark_abs_cut = min(32.0, max(12.0, skin_l_p20 - 9.0))
+    drop_thr = max(5.0, min(8.0, skin_l * 0.14))
+
+    parts = lab.reshape(h, 4, w, 4, 3).swapaxes(1, 2)[face_cells].reshape(-1, 16, 3)
+    opaque = alpha.reshape(h, 4, w, 4).swapaxes(1, 2)[face_cells].reshape(-1, 16)
+    ok = opaque >= 0.25
+    cur = mean[face_cells].copy()
+    ref_c = ref[face_cells]
+
+    l_lo = np.where(ok, parts[:, :, 0], 1e4)
+    dark_idx = np.argsort(l_lo, axis=1)[:, :4]
+    dark4 = np.take_along_axis(parts, dark_idx[:, :, None], axis=1).mean(axis=1)
+
+    l_hi = np.where(ok, parts[:, :, 0], -1e4)
+    bright_idx = np.argsort(l_hi, axis=1)[:, -4:]
+    bright4 = np.take_along_axis(parts, bright_idx[:, :, None], axis=1).mean(axis=1)
+
+    a_hi = np.where(ok, parts[:, :, 1], -1e4)
+    red_idx = np.argsort(a_hi, axis=1)[:, -5:]
+    red5 = np.take_along_axis(parts, red_idx[:, :, None], axis=1).mean(axis=1)
+
+    is_eye = eye_roi[face_cells]
+    is_eye_strict = eye_strict[face_cells]
+    is_lip = lip_roi[face_cells]
+    is_nose = nose_roi[face_cells]
+
+    # 1. 眼眉深色描边与瞳仁保留（向格内最暗 4 子格加权偏移）
+    dark_drop = ref_c[:, 0] - dark4[:, 0]
+    eye_dark = is_eye & ((dark_drop >= drop_thr) | (dark4[:, 0] <= dark_abs_cut))
+    if eye_dark.any():
+        strength = np.clip((dark_drop[eye_dark] - drop_thr * 0.4) / max(10.0, drop_thr * 2.2), 0.35, 0.78)
+        strength = np.where(is_eye_strict[eye_dark], np.maximum(strength, 0.55), strength)
+        cur[eye_dark] = cur[eye_dark] + (dark4[eye_dark] - cur[eye_dark]) * strength[:, None]
+
+    # 眼白/高光仅限紧贴瞳仁的眼裂内，避免拉灰冷光下眼睑肤色。
+    eye_bright = is_eye_strict & (~eye_dark) & (bright4[:, 0] - cur[:, 0] >= 5.5) & (bright4[:, 0] >= skin_l + 4.0)
+    if eye_bright.any():
+        cur[eye_bright] = cur[eye_bright] + (bright4[eye_bright] - cur[eye_bright]) * 0.45
+
+    # 2. 唇部描边与唇缝保留（唇缘向红润子格偏移，唇缝保留清晰暗线）
+    lip_dark = is_lip & (dark_drop >= max(6.5, drop_thr * 1.1)) & (dark4[:, 0] < skin_l - 8.0)
+    lip_red = is_lip & (~lip_dark) & ((red5[:, 1] >= skin_a + 3.0) | (red5[:, 1] - ref_c[:, 1] >= 3.0))
+    if lip_red.any():
+        r_str = np.clip((red5[lip_red, 1] - skin_a) / 14.0, 0.42, 0.74)
+        cur[lip_red] = cur[lip_red] + (red5[lip_red] - cur[lip_red]) * r_str[:, None]
+    if lip_dark.any():
+        d_str = np.clip((dark_drop[lip_dark] - 4.0) / 16.0, 0.42, 0.70)
+        cur[lip_dark] = cur[lip_dark] + (dark4[lip_dark] - cur[lip_dark]) * d_str[:, None]
+
+    # 3. 鼻孔/鼻翼细节保留
+    nose_dark = is_nose & (~is_eye) & (~is_lip) & (dark_drop >= max(6.5, drop_thr * 1.1)) & (dark4[:, 0] < skin_l - 8.0)
+    if nose_dark.any():
+        cur[nose_dark] = cur[nose_dark] + (dark4[nose_dark] - cur[nose_dark]) * 0.45
+
+    mean[face_cells] = cur
+
+
+def _sample(image: Image.Image, w: int, h: int, portrait_meta=None) -> tuple[np.ndarray, np.ndarray]:
     """每格按 4×4 子格采样。先预乘透明度，再在 Lab 中求面积均值。"""
     data = np.array(image, np.float32) / 255
     data[:, :, :3] *= data[:, :, 3:]
@@ -463,6 +720,8 @@ def _sample(image: Image.Image, w: int, h: int) -> tuple[np.ndarray, np.ndarray]
     mean /= np.maximum(weight[:, :, None], 1e-6)
 
     _emphasize(mean, weight, lab, alpha)
+    if portrait_meta is not None:
+        _emphasize_portrait_face(mean, weight, lab, alpha, portrait_meta)
     return mean, weight
 
 
@@ -617,61 +876,87 @@ def _skin_safe_mask(card: np.ndarray) -> np.ndarray:
     )
 
 
-def _portrait_skin_regions(lab: np.ndarray, visible: np.ndarray,
-                           grid_face: tuple[float, float, float, float] | None):
-    """在网格坐标系定位人像肤色、脸部主体与唇部区域。"""
+def _portrait_skin_regions(lab: np.ndarray, visible: np.ndarray, grid_portrait):
+    """在网格坐标系定位人像肤色、脸部主体、眼眉与唇部区域。"""
     rows, cols = visible.shape
     l0, a0, b0 = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
-    if grid_face is None:
+    empty = np.zeros_like(visible)
+    if grid_portrait is None:
         # 显式 portrait 但未检出人脸时，用保守的 Lab 肤色区间兜底。
         skin = visible & (l0 >= 38.0) & (l0 <= 92.0) & (a0 >= 2.0) & (a0 <= 18.0) & (b0 >= -4.0) & (b0 <= 28.0)
-        empty = np.zeros_like(visible)
-        return skin, skin, empty, empty
+        return skin, skin, empty, empty, empty, empty, empty, empty
+
+    grid_face, roll_deg, grid_eyes, wide_scene = grid_portrait
+    in_face, eye_roi, eye_strict, lip_roi, _ = _portrait_face_rois(rows, cols, grid_face, roll_deg, grid_eyes)
+    face_seed_raw = (
+        visible & in_face & (~eye_strict) & (~lip_roi)
+        & (l0 >= 18.0) & (l0 <= 95.0)
+        & (a0 >= 1.0) & (a0 <= 24.0)
+        & (b0 >= -6.0) & (b0 <= 32.0)
+    )
+    if int(face_seed_raw.sum()) >= 12:
+        l_cut = float(np.percentile(l0[face_seed_raw], 20))
+        face_seed = face_seed_raw & (l0 >= l_cut)
+    else:
+        face_seed = face_seed_raw
+
+    if int(face_seed.sum()) < 8:
+        skin = visible & (l0 >= 38.0) & (l0 <= 92.0) & (a0 >= 2.0) & (a0 <= 18.0) & (b0 >= -4.0) & (b0 <= 28.0)
+        return skin, face_seed, in_face & visible, empty, empty, empty, empty, empty
+
+    l_p15, l_med, l_p85 = np.percentile(l0[face_seed], [15, 50, 85])
+    a_med = float(np.median(a0[face_seed]))
+    b_med = float(np.median(b0[face_seed]))
+
+    # 相对肤色明度定位眼眉暗描边与眼白高光，避免暗光室内把整块上脸误判为暗部。
+    ref5 = cv2.medianBlur(lab.astype(np.float32), 5)
+    eye_dark_cut = min(36.0, max(12.0, float(l_p15) - 6.0))
+    eye_drop_thr = max(5.5, min(9.0, float(l_med) * 0.16))
+    eye_dark_mask = visible & eye_roi & (
+        (l0 <= eye_dark_cut) | ((ref5[:, :, 0] - l0 >= eye_drop_thr) & (l0 <= float(l_med) - 4.0))
+    )
+    eye_bright_mask = (
+        visible & eye_strict & (~eye_dark_mask)
+        & (l0 >= max(72.0, float(l_med) + 8.0))
+        & (np.hypot(a0, b0) <= np.hypot(a_med, b_med) + 1.5)
+    )
+    eye_mask = eye_dark_mask | eye_bright_mask
+
+    lip_red_mask = visible & lip_roi & ((a0 >= a_med + 3.2) | ((a0 - ref5[:, :, 1] >= 3.2) & (a0 >= 8.0)))
+    lip_line_cut = min(38.0, max(14.0, float(l_p15) - 4.0))
+    lip_line_mask = visible & lip_roi & (l0 <= lip_line_cut) & (ref5[:, :, 0] - l0 >= max(5.0, eye_drop_thr * 0.85))
+    lip_mask = lip_red_mask | lip_line_mask
+
+    dark_feature = visible & ((l0 < min(30.0, max(12.0, float(l_p15) - 8.0))) | eye_mask)
 
     gfx, gfy, gfw, gfh = grid_face
     gcx, gcy = gfx + gfw * 0.5, gfy + gfh * 0.5
     gy, gx = np.mgrid[0:rows, 0:cols].astype(np.float32)
-    face_ellipse = ((gx - gcx) / max(1.0, 0.48 * gfw)) ** 2 + ((gy - (gcy + 0.04 * gfh)) / max(1.0, 0.56 * gfh)) ** 2 <= 1.0
-    face_seed = (
-        visible & face_ellipse
-        & (l0 >= 38.0) & (l0 <= 94.0)
-        & (a0 >= 1.0) & (a0 <= 15.0)
-        & (b0 >= -6.0) & (b0 <= 26.0)
-    )
-    if int(face_seed.sum()) < 8:
-        skin = visible & (l0 >= 38.0) & (l0 <= 92.0) & (a0 >= 2.0) & (a0 <= 18.0) & (b0 >= -4.0) & (b0 <= 28.0)
-        empty = np.zeros_like(visible)
-        return skin, face_seed, face_ellipse & visible, empty
-
-    l_p15, _, l_p85 = np.percentile(l0[face_seed], [15, 50, 85])
-    a_med = float(np.median(a0[face_seed]))
-    b_med = float(np.median(b0[face_seed]))
-
-    lip_zone = (np.abs(gx - gcx) <= 0.24 * gfw) & (gy >= gcy + 0.14 * gfh) & (gy <= gcy + 0.40 * gfh)
-    lip_mask = visible & lip_zone & (a0 >= a_med + 4.5)
-    dark_feature = visible & (l0 < max(34.0, l_p15 - 6.0))
-
     ab_dist = np.hypot(a0 - a_med, b0 - b_med)
+    body_skin_zone = (
+        (gy >= gfy + 0.65 * gfh)
+        & (gy <= (rows if wide_scene else gfy + 2.35 * gfh))
+        & (np.abs(gx - gcx) <= (2.4 if wide_scene else 1.25) * gfw)
+    )
     skin_zone = (
         ((gx - gcx) / max(1.0, 0.58 * gfw)) ** 2 + ((gy - (gcy + 0.05 * gfh)) / max(1.0, 0.62 * gfh)) ** 2 <= 1.0
-    ) | (
-        (gy >= gfy + 0.65 * gfh) & (gy <= gfy + 2.35 * gfh) & (np.abs(gx - gcx) <= 1.25 * gfw)
-    )
+    ) | body_skin_zone
     skin_mask = (
-        visible & skin_zone & (~lip_mask) & (~dark_feature)
-        & (l0 >= max(36.0, l_p15 - 8.0)) & (l0 <= min(96.0, l_p85 + 24.0))
-        & (ab_dist <= 11.5) & (a0 >= -1.0) & (a0 <= 18.0) & (b0 >= -6.0) & (b0 <= 28.0)
+        visible & skin_zone & (~lip_mask) & (~eye_mask) & (~dark_feature)
+        & (l0 >= max(16.0, float(l_p15) - 10.0)) & (l0 <= min(96.0, float(l_p85) + 24.0))
+        & (ab_dist <= 12.5) & (a0 >= -1.0) & (a0 <= 25.0) & (b0 >= -6.0) & (b0 <= 32.0)
     )
     skin_mask |= (
-        visible & face_ellipse & (~lip_mask) & (~dark_feature)
-        & (l0 >= max(38.0, l_p15 - 6.0)) & (a0 <= 16.0)
+        visible & in_face & (~lip_mask) & (~eye_mask) & (~dark_feature)
+        & (l0 >= max(16.0, float(l_p15) - 8.0)) & (a0 <= 24.0)
     )
-    return skin_mask, face_seed, face_ellipse & visible, lip_mask
+    return skin_mask, face_seed, in_face & visible, eye_mask, eye_dark_mask, lip_mask, lip_red_mask, lip_line_mask
 
 
-def _harmonize_portrait_lab(lab: np.ndarray, skin_mask: np.ndarray,
-                            face_seed: np.ndarray, lip_mask: np.ndarray) -> np.ndarray:
-    """校正阴天/冷光欠曝人像的肤色明度与暖白平衡，避免落入 MARD 灰紫空洞。"""
+def _harmonize_portrait_lab(lab: np.ndarray, skin_mask: np.ndarray, face_seed: np.ndarray,
+                            eye_mask: np.ndarray, eye_dark_mask: np.ndarray,
+                            lip_red_mask: np.ndarray, lip_line_mask: np.ndarray) -> np.ndarray:
+    """校正阴天/暗光欠曝人像的肤色明度与暖白平衡，同时保护眼眉与唇线反差。"""
     if int(face_seed.sum()) < 8:
         return lab
     out = lab.copy()
@@ -679,14 +964,23 @@ def _harmonize_portrait_lab(lab: np.ndarray, skin_mask: np.ndarray,
     a_med = float(np.median(out[face_seed, 1]))
     b_med = float(np.median(out[face_seed, 2]))
 
-    # 1. 分段保对比提亮：仅在肤色偏暗或反差过窄时生效，同时压住暗发防止发顶泛灰。
+    # 1. 分段保对比提亮：兼容暗光室内与阴天冷光，压住暗发与眼部深色描边防止泛灰。
     if l_med < 73.0 or (l_p85 - l_p15) < 16.0:
-        t_low = max(float(l_p15), 63.0) if l_med < 73.0 else float(l_p15)
-        t_mid = max(float(l_med), 76.5) if l_med < 73.0 else float(l_med)
-        t_high = max(float(l_p85), 86.0) if l_med < 73.0 else float(l_p85)
-        src_pts = [0.0, min(24.0, l_p15 * 0.55), min(36.0, l_p15 - 4.0),
-                   float(l_p15), float(l_med), float(l_p85), min(99.0, l_p85 + 20.0), 100.0]
-        dst_pts = [0.0, min(22.0, l_p15 * 0.50), min(35.0, l_p15 - 3.0),
+        if l_med < 45.0:
+            t_low = max(float(l_p15), 58.0)
+            t_mid = max(float(l_med), 71.0)
+            t_high = max(float(l_p85), 82.0)
+            dark_anchor = min(13.0, float(l_p15) * 0.50)
+            mid_anchor = min(19.0, float(l_p15) * 0.78)
+        else:
+            t_low = max(float(l_p15), 63.0) if l_med < 73.0 else float(l_p15)
+            t_mid = max(float(l_med), 76.5) if l_med < 73.0 else float(l_med)
+            t_high = max(float(l_p85), 86.0) if l_med < 73.0 else float(l_p85)
+            dark_anchor = min(24.0, float(l_p15) * 0.55)
+            mid_anchor = min(36.0, float(l_p15) - 4.0)
+        src_pts = [0.0, dark_anchor, mid_anchor, float(l_p15), float(l_med), float(l_p85),
+                   min(99.0, float(l_p85) + 20.0), 100.0]
+        dst_pts = [0.0, dark_anchor * 0.85, max(dark_anchor + 1.0, mid_anchor - 1.0),
                    t_low, t_mid, t_high, min(96.5, t_high + 7.5), 100.0]
         for i in range(1, len(src_pts)):
             if src_pts[i] <= src_pts[i - 1] + 0.5:
@@ -694,9 +988,14 @@ def _harmonize_portrait_lab(lab: np.ndarray, skin_mask: np.ndarray,
             if dst_pts[i] <= dst_pts[i - 1] + 0.5:
                 dst_pts[i] = dst_pts[i - 1] + 0.5
         l_mapped = np.interp(out[:, :, 0], src_pts, dst_pts).astype(np.float32)
-        hair_protect = np.clip((out[:, :, 0] - 28.0) / 16.0, 0.0, 1.0)
+        hair_cut = 14.0 if l_med < 45.0 else 28.0
+        hair_protect = np.clip((out[:, :, 0] - hair_cut) / 14.0, 0.0, 1.0)
         blend = np.where(skin_mask, 1.0, hair_protect * 0.85)
+        blend = np.where(eye_dark_mask, 0.15, blend)
         out[:, :, 0] = out[:, :, 0] + (l_mapped - out[:, :, 0]) * blend
+
+    if eye_dark_mask.any():
+        out[eye_dark_mask, 0] = np.clip(out[eye_dark_mask, 0] - 4.0, 4.0, 48.0)
 
     # 2. 冷光偏紫肤色回暖：仅补偿负/偏低 b* 与偏低 a*，已偏暖人像不叠加。
     delta_b = max(0.0, min(15.0, 12.0 - b_med))
@@ -706,24 +1005,30 @@ def _harmonize_portrait_lab(lab: np.ndarray, skin_mask: np.ndarray,
         c_cur = np.hypot(out[:, :, 1], out[:, :, 2])
         mid_w = np.clip((l_cur - 30.0) / 22.0, 0.0, 1.0) * np.clip((98.0 - l_cur) / 8.0, 0.0, 1.0)
         wb_w = mid_w * np.where(skin_mask, 1.0, 0.35 * np.clip(1.0 - c_cur / 35.0, 0.15, 1.0))
+        wb_w = np.where(eye_mask, 0.0, wb_w)
         out[:, :, 2] += delta_b * wb_w
         out[:, :, 1] += delta_a * np.where(skin_mask, mid_w, 0.2 * mid_w)
 
-    if lip_mask.any() and l_med < 73.0:
-        out[lip_mask, 0] = np.clip(out[lip_mask, 0] + 6.0, 0.0, 80.0)
-        out[lip_mask, 1] = np.clip(out[lip_mask, 1] + 4.5, 0.0, 42.0)
-        out[lip_mask, 2] = np.clip(out[lip_mask, 2] + 5.0, 0.0, 26.0)
+    # 3. 唇部提亮增润与唇缝反差保持。
+    if lip_red_mask.any():
+        l_lift = 14.0 if l_med < 45.0 else (6.0 if l_med < 73.0 else 0.0)
+        out[lip_red_mask, 0] = np.clip(out[lip_red_mask, 0] + l_lift, 32.0, 78.0)
+        out[lip_red_mask, 1] = np.clip(out[lip_red_mask, 1] + 4.5, 12.0, 44.0)
+        out[lip_red_mask, 2] = np.clip(out[lip_red_mask, 2] + (4.0 if b_med < 10.0 else 1.5), 2.0, 26.0)
+    if lip_line_mask.any():
+        out[lip_line_mask, 0] = np.clip(out[lip_line_mask, 0] - 3.0, 12.0, 48.0)
     return out
 
 
 def _quantize(lab: np.ndarray, visible: np.ndarray, palette: Palette, limit: int,
               outline: int | None, denoise: bool, portrait_active: bool = False,
-              grid_face: tuple[float, float, float, float] | None = None) -> np.ndarray:
+              grid_portrait=None) -> np.ndarray:
     card = _rgb_to_lab([c.rgb for c in palette.colors]).astype(np.float32)
-    skin_mask = face_mask = lip_mask = None
+    skin_mask = face_mask = eye_mask = eye_dark_mask = lip_mask = lip_red_mask = None
     if portrait_active:
-        skin_mask, face_seed, face_mask, lip_mask = _portrait_skin_regions(lab, visible, grid_face)
-        lab = _harmonize_portrait_lab(lab, skin_mask, face_seed, lip_mask)
+        (skin_mask, face_seed, face_mask, eye_mask, eye_dark_mask,
+         lip_mask, lip_red_mask, lip_line_mask) = _portrait_skin_regions(lab, visible, grid_portrait)
+        lab = _harmonize_portrait_lab(lab, skin_mask, face_seed, eye_mask, eye_dark_mask, lip_red_mask, lip_line_mask)
 
     pixels = lab[visible]
     # 分块算全卡色差，最大板也无需一次构造 208² × 220 × 3 的差值数组。
@@ -740,16 +1045,28 @@ def _quantize(lab: np.ndarray, visible: np.ndarray, palette: Palette, limit: int
     if portrait_active and skin_mask is not None:
         vis_skin = skin_mask[visible]
         vis_face = face_mask[visible]
+        vis_eye = eye_mask[visible]
+        vis_eye_dark = eye_dark_mask[visible]
         vis_lip = lip_mask[visible]
-        weights = weights + 2.5 * vis_skin + 3.0 * vis_face + 3.5 * vis_lip
+        vis_lip_red = lip_red_mask[visible]
+        weights = weights + 2.5 * vis_skin + 3.5 * vis_face + 6.5 * vis_eye + 5.5 * vis_lip
         skin_safe = _skin_safe_mask(card)
         if skin_safe.any():
             costs[vis_skin[:, None] & (~skin_safe)[None, :]] += 70.0
         card_l, card_a, card_b = card.T
         lip_bad = (card_a < 9.0) | (card_b < 0.0) | (card_l > 84.0)
         if (~lip_bad).any():
-            costs[vis_lip[:, None] & lip_bad[None, :]] += 60.0
-        soft_warm_cloth = (~vis_skin) & (light > 48.0) & (a > 2.5) & (b > 2.0)
+            costs[vis_lip_red[:, None] & lip_bad[None, :]] += 60.0
+        eye_bad = (
+            (card_l > 44.0)
+            | ((card_l > 34.0) & (np.hypot(card_a, card_b) < 6.0))
+            | (np.hypot(card_a, card_b) > 22.0)
+            | (card_a < -3.0)
+            | (card_b < -6.0)
+        )
+        if (~eye_bad).any():
+            costs[vis_eye_dark[:, None] & eye_bad[None, :]] += 45.0
+        soft_warm_cloth = (~vis_skin) & (~vis_eye) & (light > 48.0) & (a > 2.5) & (b > 2.0)
         cool_gray = (card_a < 0.5) & (card_l > 40.0) & (card_l < 92.0)
         costs[soft_warm_cloth[:, None] & cool_gray[None, :]] += 14.0
         selected = _select_from_costs(costs, costs.argmin(axis=1), limit, outline, weights)
@@ -764,6 +1081,7 @@ def _quantize(lab: np.ndarray, visible: np.ndarray, palette: Palette, limit: int
         penalty = np.where(contrast > 23, 2.5, np.where(warm, 1.9, 1.0))
         if portrait_active and face_mask is not None:
             penalty = np.where(face_mask[visible], np.maximum(penalty, 2.2), penalty)
+            penalty = np.where(eye_mask[visible] | lip_mask[visible], 10.0, penalty)
         _smooth(indices, costs, visible, penalty)
     indices[visible] = selected[indices[visible]]
     return indices
@@ -772,12 +1090,12 @@ def _quantize(lab: np.ndarray, visible: np.ndarray, palette: Palette, limit: int
 def convert_image(image: Image.Image, /, **params) -> dict:
     """返回校对页可用的 JSON 对象。转换固定用内置 MARD 色卡。"""
     options = parse_options(params)
-    lab, visible, x_lines, y_lines, method, portrait_active, grid_face, crop_box = _pixelate(image, options)
+    lab, visible, x_lines, y_lines, method, portrait_active, grid_portrait, crop_box = _pixelate(image, options)
     palette = load_palette("mard-221")
     names = [color.code for color in palette.colors]
     outline = names.index(OUTLINE) if options["outline"] else None
     indices = _quantize(lab, visible, palette, options["max_colors"], outline, options["denoise"],
-                        portrait_active=portrait_active, grid_face=grid_face)
+                        portrait_active=portrait_active, grid_portrait=grid_portrait)
     if outline is not None:
         expanded = cv2.dilate(visible.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3)))
         indices[(expanded != 0) & ~visible] = outline
