@@ -15,7 +15,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from core.convert import BLANK, SubjectNotFound, _skin_safe_mask, convert_image, parse_options
+from core.convert import BLANK, SubjectNotFound, _sample, _skin_safe_mask, convert_image, parse_options
 from core.palette import EXAMPLE_PALETTE, _rgb_to_lab, load_palette
 from core.server import RecognitionHandler
 
@@ -236,6 +236,56 @@ class ConvertTests(unittest.TestCase):
                                      outline=True, mode="portrait")
             self.check_counts(outlined)
             self.assertIn("H7", outlined["counts"])
+
+    def test_portrait_sampling_keeps_eye_line_narrow_at_all_source_scales(self):
+        meta = ((2, 2, 36, 36), 0, [])
+        for n in (1, 2, 3, 4, 6):
+            with self.subTest(pixels_per_cell=n):
+                image = Image.new("RGBA", (40 * n, 40 * n), (180, 150, 135, 255))
+                # 一根只覆盖一行的暗线，上下行仍须明亮，空白脸颊没有凭空产生的笔画。
+                image.paste((72, 50, 47, 255), (9 * n, 15 * n, 15 * n, 15 * n + 1))
+                lab, coverage = _sample(image, 40, 40, meta)
+                self.assertTrue(np.allclose(coverage, 1))
+                light = lab[:, :, 0]
+                self.assertLess(light[15, 12], light[22, 8] - 6)
+                self.assertGreaterEqual(min(light[14, 12], light[16, 12]), light[22, 8] - 0.01)
+                self.assertTrue(np.allclose(light[23:30, 17:22], light[22, 8], atol=0.01))
+
+    def test_portrait_partial_coverage_does_not_create_highlights(self):
+        meta = ((2, 2, 36, 36), 0, [])
+        # 在眼区穿过一道透明缝。缝右边一格只覆盖三分之二，邻域亮度也必须按透明度归一。
+        image = Image.new("RGBA", (120, 120), (198, 148, 149, 255))
+        image.paste((0, 255, 0, 0), (31, 0, 40, 120))
+        lab, coverage = _sample(image, 40, 40, meta)
+        self.assertAlmostEqual(float(coverage[15, 13]), 2 / 3, places=5)
+        self.assertTrue(np.allclose(lab[15, 13:17], lab[20, 20], atol=0.02))
+
+    def test_portrait_tiles_count_final_outline_and_include_empty_boards(self):
+        image = Image.new("RGBA", (48, 48), (0, 0, 0, 0))
+        image.paste(CARD["F2"], (20, 0, 29, 48))
+        for size in (156, 208):
+            with self.subTest(size=size):
+                result = convert_image(image, mode="portrait", background="keep",
+                                       size=size, max_colors=2, outline=True)
+                self.check_counts(result)
+                self.assertIn("H7", result["counts"])
+                tiles = result["conversion"]["tiles"]
+                self.assertEqual(len(tiles), (size // 52) ** 2)
+                self.assertTrue(any(not t["counts"] for t in tiles))
+                total = Counter()
+                for i, tile in enumerate(tiles):
+                    row, col = divmod(i, size // 52)
+                    x, y = col * 52, row * 52
+                    self.assertEqual(tile["box"], [x, y, x + 52, y + 52])
+                    part = Counter(c for line in result["codes"][y:y + 52]
+                                   for c in line[x:x + 52] if c != BLANK)
+                    self.assertEqual(tile["counts"], part)
+                    self.assertEqual(tile["total_beads"], sum(part.values()))
+                    total.update(part)
+                self.assertEqual(total, result["counts"])
+        for mode, size in (("general", 156), ("portrait", 104), ("portrait", "156x208")):
+            result = convert_image(image, mode=mode, size=size, background="keep")
+            self.assertNotIn("tiles", result["conversion"])
 
     def test_portrait_hanfu_sample_crop_matting_and_skin_fidelity(self):
         if not HANFU_SAMPLE.exists():

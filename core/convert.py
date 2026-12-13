@@ -554,14 +554,15 @@ def _pixelate(image: Image.Image, options: dict):
     grid_portrait = None
     if portrait_active and portrait_meta is not None:
         face, roll_deg, eyes, wide_scene = portrait_meta
+        # ROI 以整数表示格心，而 x_lines / y_lines 指向边界。
         sub_face = (
-            (face[0] - x) * w / (right - x),
-            (face[1] - y) * h / (bottom - y),
+            (face[0] - x) * w / (right - x) - 0.5,
+            (face[1] - y) * h / (bottom - y) - 0.5,
             face[2] * w / (right - x),
             face[3] * h / (bottom - y),
         )
         sub_eyes = [
-            ((ex - x) * w / (right - x), (ey - y) * h / (bottom - y),
+            ((ex - x) * w / (right - x) - 0.5, (ey - y) * h / (bottom - y) - 0.5,
              ew * w / (right - x), eh * h / (bottom - y))
             for ex, ey, ew, eh in eyes
         ]
@@ -626,102 +627,45 @@ def _portrait_face_rois(rows: int, cols: int, grid_face: tuple[float, float, flo
     return in_face, eye_roi & in_face, eye_strict & in_face, lip_roi & in_face, nose_roi & in_face
 
 
-def _emphasize_portrait_face(mean: np.ndarray, weight: np.ndarray, lab: np.ndarray,
-                             alpha: np.ndarray, portrait_meta):
-    """脸部区域加权子格采样：保留眼线/瞳仁/眉毛/唇线与鼻孔细描边，平滑脸颊保持均值。"""
-    h, w = weight.shape
-    grid_face, roll_deg, grid_eyes = portrait_meta
-    in_face, eye_roi, eye_strict, lip_roi, nose_roi = _portrait_face_rois(h, w, grid_face, roll_deg, grid_eyes)
-    valid = weight >= 0.42
-    face_cells = in_face & valid
-    if not face_cells.any():
+def _emphasize_portrait_face(mean: np.ndarray, weight: np.ndarray, portrait_meta):
+    """沿真实明暗变化增强眼眉、鼻翼和唇线。平坦区域不加线，透明区不参与局部均值。"""
+    _, eyes, _, lips, nose = _portrait_face_rois(*weight.shape, *portrait_meta)
+    detail = (eyes | lips | nose) & (weight >= 0.5)
+    if not detail.any():
         return
-
-    ref = cv2.medianBlur(mean.astype(np.float32), 5)
-    skin_ref = face_cells & (~eye_roi) & (~lip_roi)
-    if int(skin_ref.sum()) >= 8:
-        skin_l = float(np.percentile(mean[skin_ref, 0], 60))
-        skin_l_p20 = float(np.percentile(mean[skin_ref, 0], 20))
-        skin_a = float(np.median(mean[skin_ref, 1]))
-    else:
-        skin_l, skin_l_p20, skin_a = 60.0, 48.0, 10.0
-
-    # 按当前脸部肤色明度自适应暗部与反差阈值，兼容暗光室内与正常亮光人像。
-    dark_abs_cut = min(32.0, max(12.0, skin_l_p20 - 9.0))
-    drop_thr = max(5.0, min(8.0, skin_l * 0.14))
-
-    parts = lab.reshape(h, 4, w, 4, 3).swapaxes(1, 2)[face_cells].reshape(-1, 16, 3)
-    opaque = alpha.reshape(h, 4, w, 4).swapaxes(1, 2)[face_cells].reshape(-1, 16)
-    ok = opaque >= 0.25
-    cur = mean[face_cells].copy()
-    ref_c = ref[face_cells]
-
-    l_lo = np.where(ok, parts[:, :, 0], 1e4)
-    dark_idx = np.argsort(l_lo, axis=1)[:, :4]
-    dark4 = np.take_along_axis(parts, dark_idx[:, :, None], axis=1).mean(axis=1)
-
-    l_hi = np.where(ok, parts[:, :, 0], -1e4)
-    bright_idx = np.argsort(l_hi, axis=1)[:, -4:]
-    bright4 = np.take_along_axis(parts, bright_idx[:, :, None], axis=1).mean(axis=1)
-
-    a_hi = np.where(ok, parts[:, :, 1], -1e4)
-    red_idx = np.argsort(a_hi, axis=1)[:, -5:]
-    red5 = np.take_along_axis(parts, red_idx[:, :, None], axis=1).mean(axis=1)
-
-    is_eye = eye_roi[face_cells]
-    is_eye_strict = eye_strict[face_cells]
-    is_lip = lip_roi[face_cells]
-    is_nose = nose_roi[face_cells]
-
-    # 1. 眼眉深色描边与瞳仁保留（向格内最暗 4 子格加权偏移）
-    dark_drop = ref_c[:, 0] - dark4[:, 0]
-    eye_dark = is_eye & ((dark_drop >= drop_thr) | (dark4[:, 0] <= dark_abs_cut))
-    if eye_dark.any():
-        strength = np.clip((dark_drop[eye_dark] - drop_thr * 0.4) / max(10.0, drop_thr * 2.2), 0.35, 0.78)
-        strength = np.where(is_eye_strict[eye_dark], np.maximum(strength, 0.55), strength)
-        cur[eye_dark] = cur[eye_dark] + (dark4[eye_dark] - cur[eye_dark]) * strength[:, None]
-
-    # 眼白/高光仅限紧贴瞳仁的眼裂内，避免拉灰冷光下眼睑肤色。
-    eye_bright = is_eye_strict & (~eye_dark) & (bright4[:, 0] - cur[:, 0] >= 5.5) & (bright4[:, 0] >= skin_l + 4.0)
-    if eye_bright.any():
-        cur[eye_bright] = cur[eye_bright] + (bright4[eye_bright] - cur[eye_bright]) * 0.45
-
-    # 2. 唇部描边与唇缝保留（唇缘向红润子格偏移，唇缝保留清晰暗线）
-    lip_dark = is_lip & (dark_drop >= max(6.5, drop_thr * 1.1)) & (dark4[:, 0] < skin_l - 8.0)
-    lip_red = is_lip & (~lip_dark) & ((red5[:, 1] >= skin_a + 3.0) | (red5[:, 1] - ref_c[:, 1] >= 3.0))
-    if lip_red.any():
-        r_str = np.clip((red5[lip_red, 1] - skin_a) / 14.0, 0.42, 0.74)
-        cur[lip_red] = cur[lip_red] + (red5[lip_red] - cur[lip_red]) * r_str[:, None]
-    if lip_dark.any():
-        d_str = np.clip((dark_drop[lip_dark] - 4.0) / 16.0, 0.42, 0.70)
-        cur[lip_dark] = cur[lip_dark] + (dark4[lip_dark] - cur[lip_dark]) * d_str[:, None]
-
-    # 3. 鼻孔/鼻翼细节保留
-    nose_dark = is_nose & (~is_eye) & (~is_lip) & (dark_drop >= max(6.5, drop_thr * 1.1)) & (dark4[:, 0] < skin_l - 8.0)
-    if nose_dark.any():
-        cur[nose_dark] = cur[nose_dark] + (dark4[nose_dark] - cur[nose_dark]) * 0.45
-
-    mean[face_cells] = cur
+    light = mean[:, :, 0]
+    local = cv2.GaussianBlur(light * weight, (0, 0), 1.2)
+    mass = cv2.GaussianBlur(weight, (0, 0), 1.2)
+    residual = light[detail] - local[detail] / mass[detail]
+    # 同时保留细暗线与相邻亮点，避免两格都取最暗子格而把眼裂涂实。
+    change = np.clip(residual * 0.5, -7, 7)
+    light[detail] = np.clip(light[detail] + change, 0, 100)
 
 
 def _sample(image: Image.Image, w: int, h: int, portrait_meta=None) -> tuple[np.ndarray, np.ndarray]:
-    """每格按 4×4 子格采样。先预乘透明度，再在 Lab 中求面积均值。"""
+    """每格最多取 4×4 子格。先预乘透明度，再在 Lab 中按覆盖率求面积均值。"""
     data = np.array(image, np.float32) / 255
     data[:, :, :3] *= data[:, :, 3:]
-    n = 4 if min(image.width / w, image.height / h) >= 4 else 1
+    available = int(min(image.width / w, image.height / h))
+    # 通用细节选择固定读取 4×4。人脸可用 2×2、3×3，源像素不足时不插值造细节。
+    n = 4 if available >= 4 else 1
+    if portrait_meta is not None:
+        n = max(1, min(4, available))
     tile = cv2.resize(data, (w * n, h * n), interpolation=cv2.INTER_AREA)
     alpha = tile[:, :, 3:]
     rgb = tile[:, :, :3] / np.maximum(alpha, 1e-6)
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
     if n == 1:
-        return lab, alpha[:, :, 0]
-    weight = cv2.resize(alpha, (w, h), interpolation=cv2.INTER_AREA)
-    mean = cv2.resize(lab * alpha, (w, h), interpolation=cv2.INTER_AREA)
-    mean /= np.maximum(weight[:, :, None], 1e-6)
+        mean, weight = lab, alpha[:, :, 0]
+    else:
+        weight = cv2.resize(alpha, (w, h), interpolation=cv2.INTER_AREA)
+        mean = cv2.resize(lab * alpha, (w, h), interpolation=cv2.INTER_AREA)
+        mean /= np.maximum(weight[:, :, None], 1e-6)
 
-    _emphasize(mean, weight, lab, alpha)
     if portrait_meta is not None:
-        _emphasize_portrait_face(mean, weight, lab, alpha, portrait_meta)
+        _emphasize_portrait_face(mean, weight, portrait_meta)
+    elif n == 4:
+        _emphasize(mean, weight, lab, alpha)
     return mean, weight
 
 
@@ -954,52 +898,32 @@ def _portrait_skin_regions(lab: np.ndarray, visible: np.ndarray, grid_portrait):
 
 
 def _harmonize_portrait_lab(lab: np.ndarray, skin_mask: np.ndarray, face_seed: np.ndarray,
-                            eye_mask: np.ndarray, eye_dark_mask: np.ndarray,
-                            lip_red_mask: np.ndarray, lip_line_mask: np.ndarray) -> np.ndarray:
+                            face_mask: np.ndarray, eye_mask: np.ndarray, lip_red_mask: np.ndarray,
+                            lip_line_mask: np.ndarray) -> np.ndarray:
     """校正阴天/暗光欠曝人像的肤色明度与暖白平衡，同时保护眼眉与唇线反差。"""
     if int(face_seed.sum()) < 8:
         return lab
     out = lab.copy()
-    l_p15, l_med, l_p85 = np.percentile(out[face_seed, 0], [15, 50, 85])
+    l_med = float(np.median(out[face_seed, 0]))
     a_med = float(np.median(out[face_seed, 1]))
     b_med = float(np.median(out[face_seed, 2]))
 
-    # 1. 分段保对比提亮：兼容暗光室内与阴天冷光，压住暗发与眼部深色描边防止泛灰。
-    if l_med < 73.0 or (l_p85 - l_p15) < 16.0:
-        if l_med < 45.0:
-            t_low = max(float(l_p15), 58.0)
-            t_mid = max(float(l_med), 71.0)
-            t_high = max(float(l_p85), 82.0)
-            dark_anchor = min(13.0, float(l_p15) * 0.50)
-            mid_anchor = min(19.0, float(l_p15) * 0.78)
-        else:
-            t_low = max(float(l_p15), 63.0) if l_med < 73.0 else float(l_p15)
-            t_mid = max(float(l_med), 76.5) if l_med < 73.0 else float(l_med)
-            t_high = max(float(l_p85), 86.0) if l_med < 73.0 else float(l_p85)
-            dark_anchor = min(24.0, float(l_p15) * 0.55)
-            mid_anchor = min(36.0, float(l_p15) - 4.0)
-        src_pts = [0.0, dark_anchor, mid_anchor, float(l_p15), float(l_med), float(l_p85),
-                   min(99.0, float(l_p85) + 20.0), 100.0]
-        dst_pts = [0.0, dark_anchor * 0.85, max(dark_anchor + 1.0, mid_anchor - 1.0),
-                   t_low, t_mid, t_high, min(96.5, t_high + 7.5), 100.0]
-        for i in range(1, len(src_pts)):
-            if src_pts[i] <= src_pts[i - 1] + 0.5:
-                src_pts[i] = src_pts[i - 1] + 0.5
-            if dst_pts[i] <= dst_pts[i - 1] + 0.5:
-                dst_pts[i] = dst_pts[i - 1] + 0.5
-        l_mapped = np.interp(out[:, :, 0], src_pts, dst_pts).astype(np.float32)
-        hair_cut = 14.0 if l_med < 45.0 else 28.0
-        hair_protect = np.clip((out[:, :, 0] - hair_cut) / 14.0, 0.0, 1.0)
-        blend = np.where(skin_mask, 1.0, hair_protect * 0.85)
-        blend = np.where(eye_dark_mask, 0.15, blend)
-        out[:, :, 0] = out[:, :, 0] + (l_mapped - out[:, :, 0]) * blend
+    # face_seed 的最低亮度为 18。用同一条连续曲线保留脸部明暗层次。
+    light = out[:, :, 0]
+    if l_med < 80:
+        # 在 L*=7 处锚定黑场，将肤色中位数向 80 拉近六成，90 以上留给高光。
+        target = l_med + 0.6 * (80 - l_med)
+        knee = 7 + (90 - 7) * (l_med - 7) / (target - 7)
+        mapped = np.interp(light, [0, 7, knee, 100], [0, 7, 90, 100])
+        # 保护脸外的暗发和低饱和阴影，脸缘平滑过渡。
+        blend = cv2.GaussianBlur(face_mask.astype(np.float32), (0, 0), 1.5)
+        protect = np.clip((light - 0.7 * l_med) / 25, 0.0, 1.0)
+        blend = np.where(skin_mask, 1.0, np.maximum(blend, protect))
+        light[:] += (mapped - light) * blend
 
-    if eye_dark_mask.any():
-        out[eye_dark_mask, 0] = np.clip(out[eye_dark_mask, 0] - 4.0, 4.0, 48.0)
-
-    # 2. 冷光偏紫肤色回暖：仅补偿负/偏低 b* 与偏低 a*，已偏暖人像不叠加。
-    delta_b = max(0.0, min(15.0, 12.0 - b_med))
-    delta_a = max(0.0, min(4.0, 8.5 - a_med))
+    # 冷光偏紫肤色回暖：仅补偿负/偏低 b* 与偏低 a*，已偏暖人像不叠加。
+    delta_b = max(0.0, min(15.0, 10.0 - b_med))
+    delta_a = max(0.0, min(4.0, 9.5 - a_med))
     if delta_b > 0.0 or delta_a > 0.0:
         l_cur = out[:, :, 0]
         c_cur = np.hypot(out[:, :, 1], out[:, :, 2])
@@ -1009,14 +933,12 @@ def _harmonize_portrait_lab(lab: np.ndarray, skin_mask: np.ndarray, face_seed: n
         out[:, :, 2] += delta_b * wb_w
         out[:, :, 1] += delta_a * np.where(skin_mask, mid_w, 0.2 * mid_w)
 
-    # 3. 唇部提亮增润与唇缝反差保持。
+    # 仅增强唇色和唇缝，不整体抬升嘴唇明度。
     if lip_red_mask.any():
-        l_lift = 14.0 if l_med < 45.0 else (6.0 if l_med < 73.0 else 0.0)
-        out[lip_red_mask, 0] = np.clip(out[lip_red_mask, 0] + l_lift, 32.0, 78.0)
         out[lip_red_mask, 1] = np.clip(out[lip_red_mask, 1] + 4.5, 12.0, 44.0)
         out[lip_red_mask, 2] = np.clip(out[lip_red_mask, 2] + (4.0 if b_med < 10.0 else 1.5), 2.0, 26.0)
     if lip_line_mask.any():
-        out[lip_line_mask, 0] = np.clip(out[lip_line_mask, 0] - 3.0, 12.0, 48.0)
+        out[lip_line_mask, 0] = np.clip(out[lip_line_mask, 0] - 2.0, 4.0, 100.0)
     return out
 
 
@@ -1028,14 +950,19 @@ def _quantize(lab: np.ndarray, visible: np.ndarray, palette: Palette, limit: int
     if portrait_active:
         (skin_mask, face_seed, face_mask, eye_mask, eye_dark_mask,
          lip_mask, lip_red_mask, lip_line_mask) = _portrait_skin_regions(lab, visible, grid_portrait)
-        lab = _harmonize_portrait_lab(lab, skin_mask, face_seed, eye_mask, eye_dark_mask, lip_red_mask, lip_line_mask)
+        lab = _harmonize_portrait_lab(lab, skin_mask, face_seed, face_mask, eye_mask, lip_red_mask, lip_line_mask)
 
     pixels = lab[visible]
+    vis_face = face_mask[visible] if portrait_active else None
     # 分块算全卡色差，最大板也无需一次构造 208² × 220 × 3 的差值数组。
     costs = np.empty((len(pixels), len(card)), np.float32)
     for start in range(0, len(pixels), 2048):
         batch = slice(start, start + 2048)
-        costs[batch] = np.linalg.norm(pixels[batch, None] - card, axis=2)
+        delta = pixels[batch, None] - card
+        if vis_face is not None:
+            # 脸部明度差加倍，避免近似色吞掉鼻影、眼白和细小唇缝。
+            delta[vis_face[batch], :, 0] *= 2
+        costs[batch] = np.linalg.norm(delta, axis=2)
     # 浅暖色渐变与高对比细节提高选色权重，并收紧后续去噪的改色预算。
     light, a, b = pixels.T
     warm = (light > 55) & (a > 3) & (a < 28) & (b > 3) & (b < 30)
@@ -1044,30 +971,23 @@ def _quantize(lab: np.ndarray, visible: np.ndarray, palette: Palette, limit: int
 
     if portrait_active and skin_mask is not None:
         vis_skin = skin_mask[visible]
-        vis_face = face_mask[visible]
         vis_eye = eye_mask[visible]
         vis_eye_dark = eye_dark_mask[visible]
         vis_lip = lip_mask[visible]
         vis_lip_red = lip_red_mask[visible]
         weights = weights + 2.5 * vis_skin + 3.5 * vis_face + 6.5 * vis_eye + 5.5 * vis_lip
+        card_l, card_a, card_b = card.T
+        # 限制眼线偏色，允许原图眼部阴影和反光落在不同明度。
+        eye_bad = (np.hypot(card_a, card_b) > 22.0) | (card_a < -3.0) | (card_b < -6.0)
+        costs[vis_eye_dark[:, None] & eye_bad[None, :]] += 45.0
         skin_safe = _skin_safe_mask(card)
         if skin_safe.any():
             costs[vis_skin[:, None] & (~skin_safe)[None, :]] += 70.0
-        card_l, card_a, card_b = card.T
         lip_bad = (card_a < 9.0) | (card_b < 0.0) | (card_l > 84.0)
         if (~lip_bad).any():
             costs[vis_lip_red[:, None] & lip_bad[None, :]] += 60.0
-        eye_bad = (
-            (card_l > 44.0)
-            | ((card_l > 34.0) & (np.hypot(card_a, card_b) < 6.0))
-            | (np.hypot(card_a, card_b) > 22.0)
-            | (card_a < -3.0)
-            | (card_b < -6.0)
-        )
-        if (~eye_bad).any():
-            costs[vis_eye_dark[:, None] & eye_bad[None, :]] += 45.0
         soft_warm_cloth = (~vis_skin) & (~vis_eye) & (light > 48.0) & (a > 2.5) & (b > 2.0)
-        cool_gray = (card_a < 0.5) & (card_l > 40.0) & (card_l < 92.0)
+        cool_gray = ((card_a < 0.5) | (card_b < 0)) & (card_l > 40.0) & (card_l < 92.0)
         costs[soft_warm_cloth[:, None] & cool_gray[None, :]] += 14.0
         selected = _select_from_costs(costs, costs.argmin(axis=1), limit, outline, weights)
     else:
@@ -1080,11 +1000,23 @@ def _quantize(lab: np.ndarray, visible: np.ndarray, palette: Palette, limit: int
     if denoise:
         penalty = np.where(contrast > 23, 2.5, np.where(warm, 1.9, 1.0))
         if portrait_active and face_mask is not None:
-            penalty = np.where(face_mask[visible], np.maximum(penalty, 2.2), penalty)
-            penalty = np.where(eye_mask[visible] | lip_mask[visible], 10.0, penalty)
+            # 明度已加权。允许脸颊合并近色，眼唇仍需更小的改色损失。
+            penalty = np.where(vis_face, 0.8, penalty)
+            penalty = np.where(vis_eye | vis_lip, 1.5, penalty)
         _smooth(indices, costs, visible, penalty)
     indices[visible] = selected[indices[visible]]
     return indices
+
+
+def _portrait_tiles(codes: list[list[str]]) -> list[dict]:
+    """整图量化和描边后，按行切成 52 格方板，保留空板以便定位。"""
+    tiles = []
+    for y in range(0, len(codes), 52):
+        for x in range(0, len(codes[0]), 52):
+            counts = Counter(c for row in codes[y:y + 52] for c in row[x:x + 52] if c != BLANK)
+            tiles.append(dict(box=[x, y, x + 52, y + 52], counts=dict(sorted(counts.items())),
+                              total_beads=sum(counts.values())))
+    return tiles
 
 
 def convert_image(image: Image.Image, /, **params) -> dict:
@@ -1117,6 +1049,8 @@ def convert_image(image: Image.Image, /, **params) -> dict:
     conversion["background_method"] = method
     if portrait_active or "mode" in params:
         conversion["mode"] = "portrait" if portrait_active else options["mode"]
+    if portrait_active and options["columns"] == options["rows"] and options["rows"] in (156, 208):
+        conversion["tiles"] = _portrait_tiles(codes)
     if crop_box is not None:
         conversion["crop_box"] = list(crop_box)
     result.update(hex_map={**hex_map, BLANK: "#FFFFFF"}, total_beads=sum(counts.values()),
