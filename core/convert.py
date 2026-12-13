@@ -532,6 +532,70 @@ def _subject(image: Image.Image, background: str, denoise: bool,
     return rgba, source_size, method, portrait_active, portrait_meta, crop_box
 
 
+def _align_portrait_grid(canvas: Image.Image, bounds, w: int, h: int, portrait_meta):
+    """小脸的细线可能正好跨格。向外微调取样框，保留完整主体和等距格线。"""
+    x, y, right, bottom = bounds
+    sx, sy = (right - x) / w, (bottom - y) / h
+    (fx, fy, fw, fh), roll, eyes, _ = portrait_meta
+    if min(w, h) < 40 or min(sx, sy) < 4 or not 12 <= fw / sx < 28:
+        return bounds
+
+    # 只在脸部小图试排，单边最多 256 像素。透明轮廓附近不参与打分。
+    left, top = int(fx - 2 * sx), int(fy - 2 * sy)
+    patch = canvas.crop((left, top, int(fx + fw + 2 * sx), int(fy + fh + 2 * sy)))
+    pw, ph = patch.size
+    patch.thumbnail((256, 256), Image.Resampling.BOX)
+    rx, ry = patch.width / pw, patch.height / ph
+    face = ((fx - left) * rx, (fy - top) * ry, fw * rx, fh * ry)
+    pupils = [((ex - left) * rx, (ey - top) * ry, ew * rx, eh * ry) for ex, ey, ew, eh in eyes]
+    rgba = np.asarray(patch)
+    light = cv2.cvtColor(rgba, cv2.COLOR_RGBA2GRAY).astype(np.float32)
+    alpha = rgba[:, :, 3].astype(np.float32) / 255
+    _, _, eye, lip, nose = _portrait_face_rois(*light.shape, face, roll, pupils)
+    kernel = np.ones((max(1, round(sy * ry)), max(1, round(sx * rx))), np.uint8)
+    interior = cv2.erode(alpha, kernel) > 0.95
+    roi = (eye | lip | nose) & interior
+    if not roi.any():
+        return bounds
+
+    # 同时比较低通亮度和梯度，按各部位的原始线条能量归一，避免只顾最深的眼线。
+    sigma = max(0.8, face[2] / 64)
+
+    def detail(values):
+        low = cv2.GaussianBlur(values, (0, 0), sigma)
+        return np.stack([*np.gradient(low), low * (0.6 / sigma)], axis=2)[roi]
+
+    reference = detail(light)
+    energy = np.sum(reference[:, :2] ** 2, axis=1)
+    weights = sum(m[roi] / max(1.0, energy[m[roi]].sum()) for m in (eye, lip, nose))
+    px = left + (np.arange(patch.width) + 0.5) / rx
+    py = top + (np.arange(patch.height) + 0.5) / ry
+    signal = (light * alpha).ravel()
+
+    def loss(box):
+        x0, y0, x1, y1 = box
+        u = np.floor((px - x0) * w / (x1 - x0)).astype(np.int32)
+        v = np.floor((py - y0) * h / (y1 - y0)).astype(np.int32)
+        ids = ((v - v.min())[:, None] * (u.max() - u.min() + 1) + (u - u.min())).ravel()
+        means = np.bincount(ids, signal) / np.maximum(1e-6, np.bincount(ids, alpha.ravel()))
+        sample = means[ids].reshape(light.shape).astype(np.float32)
+        return np.dot(np.sum((detail(sample) - reference) ** 2, axis=1), weights)
+
+    best, best_loss = bounds, loss(bounds)
+    # 两个轴按同一比例扩展，最多约 1%。改善很小时仍用原框。
+    for ratio in (0.005, 0.01):
+        dx, dy = round((right - x) * ratio), round((bottom - y) * ratio)
+        offsets_x = np.unique(np.rint(np.linspace(0, dx, 6)).astype(int))
+        offsets_y = np.unique(np.rint(np.linspace(0, dy, 6)).astype(int))
+        for i in offsets_x.tolist():
+            for j in offsets_y.tolist():
+                box = (x - i, y - j, right + dx - i, bottom + dy - j)
+                score = loss(box) + 3 * ratio
+                if score < best_loss:
+                    best, best_loss = box, score
+    return best
+
+
 def _pixelate(image: Image.Image, options: dict):
     columns, rows = options["columns"], options["rows"]
     canvas, (source_w, source_h), method, portrait_active, portrait_meta, crop_box = _subject(
@@ -549,6 +613,8 @@ def _pixelate(image: Image.Image, options: dict):
     w = max(1, round((right - x) * scale))
     h = max(1, round((bottom - y) * scale))
     left, top = (columns - w) // 2, (rows - h) // 2
+    if method == "grabcut" and portrait_meta is not None:
+        x, y, right, bottom = _align_portrait_grid(canvas, (x, y, right, bottom), w, h, portrait_meta)
 
     sub_portrait = None
     grid_portrait = None
@@ -627,7 +693,22 @@ def _portrait_face_rois(rows: int, cols: int, grid_face: tuple[float, float, flo
     return in_face, eye_roi & in_face, eye_strict & in_face, lip_roi & in_face, nose_roi & in_face
 
 
-def _emphasize_portrait_face(mean: np.ndarray, weight: np.ndarray, portrait_meta):
+def _subcell_detail(light, samples, alpha, width):
+    """把一格一色丢掉的子格明暗变化投回网格。只补偿平滑后仍能看见的边缘。"""
+    n = samples.shape[0] // light.shape[0]
+    expanded = cv2.resize(light, samples.shape[::-1], interpolation=cv2.INTER_NEAREST)
+    error = (samples - expanded) * alpha
+    sigma = np.clip(n * width / 48, 1.0, 6.0)
+    low = cv2.GaussianBlur(error, (0, 0), sigma)
+    # 用尺度归一的负拉普拉斯提取亮暗两侧，面积投影回每颗豆的单一明度。
+    high = cv2.Laplacian(low, cv2.CV_32F) * (-2 * sigma ** 2)
+    projected = cv2.resize(high, light.shape[::-1], interpolation=cv2.INTER_AREA)
+    # 邻格的线条不能在本格凭空加深。用格内真实起伏限制跨格补偿。
+    spread = cv2.resize(np.abs(error), light.shape[::-1], interpolation=cv2.INTER_AREA)
+    return np.clip(projected, -spread, spread)
+
+
+def _emphasize_portrait_face(mean: np.ndarray, weight: np.ndarray, portrait_meta, subcell=None):
     """沿真实明暗变化增强眼眉、鼻翼和唇线。平坦区域不加线，透明区不参与局部均值。"""
     _, eyes, _, lips, nose = _portrait_face_rois(*weight.shape, *portrait_meta)
     detail = (eyes | lips | nose) & (weight >= 0.5)
@@ -639,6 +720,8 @@ def _emphasize_portrait_face(mean: np.ndarray, weight: np.ndarray, portrait_meta
     residual = light[detail] - local[detail] / mass[detail]
     # 同时保留细暗线与相邻亮点，避免两格都取最暗子格而把眼裂涂实。
     change = np.clip(residual * 0.5, -7, 7)
+    if subcell is not None:
+        change = np.clip(0.6 * change + subcell[detail], -8, 8)
     light[detail] = np.clip(light[detail] + change, 0, 100)
 
 
@@ -663,7 +746,10 @@ def _sample(image: Image.Image, w: int, h: int, portrait_meta=None) -> tuple[np.
         mean /= np.maximum(weight[:, :, None], 1e-6)
 
     if portrait_meta is not None:
-        _emphasize_portrait_face(mean, weight, portrait_meta)
+        subcell = None
+        if n > 1:
+            subcell = _subcell_detail(mean[:, :, 0], lab[:, :, 0], alpha[:, :, 0], portrait_meta[0][2])
+        _emphasize_portrait_face(mean, weight, portrait_meta, subcell)
     elif n == 4:
         _emphasize(mean, weight, lab, alpha)
     return mean, weight
@@ -942,6 +1028,67 @@ def _harmonize_portrait_lab(lab: np.ndarray, skin_mask: np.ndarray, face_seed: n
     return out
 
 
+def _refine_portrait_features(indices, lab, colors, detail, costs, face_width, denoise):
+    """用已选色号补偿五官邻格的明度误差。去噪时同时计算本格和四邻的孤立格增减。"""
+    y, x = np.nonzero(detail)
+    if not len(y):
+        return
+    # 高斯平滑后梯度误差的二次型对应负高斯拉普拉斯核。归一化后中心项为 1，
+    # 单格改色时只需用非中心项修正目标。最小尺度计入方格自身的面积平均。
+    sigma = min(1.45, np.hypot(face_width / 50, 0.4))
+    dy, dx = np.mgrid[-4:5, -4:5]
+    radius = (dx ** 2 + dy ** 2) / (2 * sigma ** 2)
+    kernel = (1 - radius) * np.exp(-radius)
+    kernel[4, 4] = 0
+    visible = indices >= 0
+    target, light = lab[:, :, 0], colors[:, 0]
+    error = np.where(visible, light[indices] - target, 0)
+    # 保留原有眼唇、暖肤色惩罚。禁止用大幅偏色换取很小的线条改进。
+    fidelity = (costs / 5) ** 2
+    fidelity[costs > costs.min(axis=1, keepdims=True) + 16] = np.inf
+    penalty = np.clip(face_width, 12, 56)
+    if denoise:
+        # 补明度时避免在平滑皮肤上交替出现偏黄和偏粉的豆子。比较邻格的色度误差，
+        # 保留原图本身的色度边缘。小脸的邻格可能属于不同五官，相应减弱约束。
+        chroma_error = colors[indices, 1:] - lab[:, :, 1:]
+        chroma_error[~visible] = 0
+        mass = cv2.boxFilter(visible.astype(np.float32), -1, (3, 3), normalize=False,
+                             borderType=cv2.BORDER_CONSTANT)
+        mass = np.maximum(1, mass - 1)
+        strength = 0.15 * min(1.0, face_width / 64) ** 2
+    # 间隔三格同时更新，同批格子的四邻互不重叠，结果与执行线程数无关。
+    groups = (y % 3) * 3 + x % 3
+    candidates = np.arange(len(light))
+    for _ in range(2):
+        for group in (0, 4, 8, 1, 5, 6, 2, 3, 7):
+            take = groups == group
+            u, v = y[take], x[take]
+            if not len(u):
+                continue
+            correction = cv2.filter2D(error, -1, kernel, borderType=cv2.BORDER_CONSTANT)[u, v]
+            desired = target[u, v] - np.clip(0.85 * correction, -8, 8)
+            loss = (light - desired[:, None]) ** 2 + fidelity[take]
+            if denoise:
+                total = cv2.boxFilter(chroma_error, -1, (3, 3), normalize=False,
+                                      borderType=cv2.BORDER_CONSTANT)
+                bias = (total[u, v] - chroma_error[u, v]) / mass[u, v, None]
+                delta = colors[:, 1:] - (lab[u, v, 1:] + bias)[:, None]
+                loss += strength * np.sum(delta ** 2, axis=2)
+                neighbors = _neighbors(indices)
+                matches = (neighbors == indices[:, :, None]).sum(axis=2)
+                adjacent = neighbors[u, v]
+                # 去掉本格对邻格的贡献后，哪些邻格需要本格来配对？
+                alone = _neighbors(matches)[u, v] == (adjacent == indices[u, v, None])
+                same = adjacent[:, :, None] == candidates
+                loss += penalty * (~same.any(axis=1))
+                loss -= penalty * (same & alone[:, :, None]).sum(axis=1)
+            best = loss.argmin(axis=1)
+            indices[u, v] = best
+            error[u, v] = light[best] - target[u, v]
+            if denoise:
+                chroma_error[u, v] = colors[best, 1:] - lab[u, v, 1:]
+
+
 def _quantize(lab: np.ndarray, visible: np.ndarray, palette: Palette, limit: int,
               outline: int | None, denoise: bool, portrait_active: bool = False,
               grid_portrait=None) -> np.ndarray:
@@ -997,13 +1144,30 @@ def _quantize(lab: np.ndarray, visible: np.ndarray, palette: Palette, limit: int
         costs = costs[:, selected]
     indices = np.full(visible.shape, -1, dtype=np.int32)
     indices[visible] = costs.argmin(axis=1)
+    detail = None
+    if portrait_active and grid_portrait is not None and len(selected) > 1:
+        _, eyes, _, lips, nose = _portrait_face_rois(*visible.shape, *grid_portrait[:3])
+        detail = (eyes | lips | nose) & visible
+        # _smooth 会原地重写 costs，只保留待细调格子的原代价。
+        vis_detail = detail[visible]
+        detail_costs = costs[vis_detail]
+        # 浅暖过渡区尽量沿用肤色色阶，避免局部补偿把它换成冷灰或浓粉。保留真红唇。
+        soft_skin = (warm & ~vis_lip_red)[vis_detail]
+        unsuitable = ~skin_safe[selected] & (card_l[selected] > 35)
+        detail_costs[soft_skin[:, None] & unsuitable] += 8
     if denoise:
         penalty = np.where(contrast > 23, 2.5, np.where(warm, 1.9, 1.0))
         if portrait_active and face_mask is not None:
             # 明度已加权。允许脸颊合并近色，眼唇仍需更小的改色损失。
+            if grid_portrait is not None:
+                # 细节区会在最后单独复核，外围低反差区优先合并相近色。
+                penalty = np.where(contrast <= 23, penalty * 0.85, penalty)
             penalty = np.where(vis_face, 0.8, penalty)
             penalty = np.where(vis_eye | vis_lip, 1.5, penalty)
         _smooth(indices, costs, visible, penalty)
+    if detail is not None:
+        _refine_portrait_features(indices, lab, card[selected], detail, detail_costs,
+                                  grid_portrait[0][2], denoise)
     indices[visible] = selected[indices[visible]]
     return indices
 

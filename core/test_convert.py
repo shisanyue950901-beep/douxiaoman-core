@@ -15,7 +15,10 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from core.convert import BLANK, SubjectNotFound, _sample, _skin_safe_mask, convert_image, parse_options
+from core.convert import (
+    BLANK, SubjectNotFound, _align_portrait_grid, _refine_portrait_features,
+    _sample, _skin_safe_mask, _subcell_detail, convert_image, parse_options,
+)
 from core.palette import EXAMPLE_PALETTE, _rgb_to_lab, load_palette
 from core.server import RecognitionHandler
 
@@ -259,6 +262,73 @@ class ConvertTests(unittest.TestCase):
         lab, coverage = _sample(image, 40, 40, meta)
         self.assertAlmostEqual(float(coverage[15, 13]), 2 / 3, places=5)
         self.assertTrue(np.allclose(lab[15, 13:17], lab[20, 20], atol=0.02))
+
+    def test_small_face_aligns_split_lines_without_clipping(self):
+        image = Image.new("RGBA", (640, 640), (235, 182, 133, 255))
+        bounds = (0, 0, 640, 640)
+        meta = ((240, 240, 160, 160), 0, [], False)
+        self.assertEqual(_align_portrait_grid(image, bounds, 80, 80, meta), bounds)
+        # 两条眼线和唇缝各占半格，恰好被原格线均分。
+        for x in (290, 346):
+            image.paste((36, 31, 31, 255), (x - 10, 302, x + 10, 306))
+        image.paste((116, 53, 46, 255), (299, 358, 341, 362))
+        box = _align_portrait_grid(image, bounds, 80, 80, meta)
+        x, y, right, bottom = box
+        self.assertTrue(x <= 0 and y <= 0 and right >= 640 and bottom >= 640)
+        self.assertTrue(right - x == bottom - y <= 647)
+        before, _ = _sample(image, 80, 80)
+        after, _ = _sample(image.crop(box), 80, 80)
+        self.assertLess(after[36:40, 35:38, 0].min(), before[36:40, 35:38, 0].min() - 8)
+        self.assertEqual(_align_portrait_grid(image, bounds, 160, 160, meta), bounds)
+        self.assertEqual(_align_portrait_grid(image, bounds, 80, 80, meta), box)
+
+    def test_subcell_detail_separates_equal_means_and_preserves_flat_neighbors(self):
+        mean = np.full((11, 15), 50, np.float32)
+        samples = np.full((44, 60), 50, np.float32)
+        # 相邻两格均为左暗右亮，面积均值相同。远看应左格更暗、右格更亮。
+        samples[:, 24:26] = samples[:, 28:30] = 30
+        samples[:, 26:28] = samples[:, 30:32] = 70
+        alpha = np.ones_like(samples)
+        delta = _subcell_detail(mean, samples, alpha, 30)
+        self.assertLess(delta[5, 6], -1)
+        self.assertGreater(delta[5, 7], 1)
+        self.assertFalse(delta[:, :6].any() or delta[:, 8:].any())
+        alpha[:, 24:32] = 0
+        self.assertFalse(_subcell_detail(mean, samples, alpha, 30).any())
+
+    def test_portrait_refinement_respects_mask_palette_and_denoise(self):
+        detail = np.zeros((8, 10), bool)
+        detail[2, 3] = detail[5, 8] = True
+        lab = np.zeros((*detail.shape, 3), np.float32)
+        lab[:, :, 0] = 50
+        lab[2, 3, 0], lab[5, 8, 0] = 53, 68
+        colors = np.zeros((4, 3), np.float32)
+        colors[:, 0] = [50, 54, 66, 68]
+        # 最亮的候选色有偏色惩罚，应使用明度接近的第三色。
+        costs = np.array([[6, 2, 26, 30], [36, 28, 4, 65]], np.float32)
+        for denoise in (False, True):
+            indices = np.zeros(detail.shape, np.int32)
+            indices[0, :] = -1
+            initial = indices.copy()
+            _refine_portrait_features(indices, lab, colors, detail, costs, 32, denoise)
+            np.testing.assert_array_equal(indices[~detail], initial[~detail])
+            self.assertEqual(indices[2, 3], 0 if denoise else 1)
+            self.assertEqual(indices[5, 8], 2)
+
+    def test_detected_face_in_rectangular_grid_with_tiny_palette(self):
+        image = Image.new("RGB", (160, 240), (225, 174, 142))
+        image.paste((32, 18, 10), (55, 72, 73, 78))
+        meta = ((36, 40, 88, 88), -12, [(64, 75, 20, 20)])
+        with patch("core.convert._detect_portrait_meta", return_value=meta):
+            for cap in (1, 2, 48):
+                with self.subTest(cap=cap):
+                    result = convert_image(image, size="52x78", background="keep",
+                                           outline=True, max_colors=cap, denoise=False)
+                    self.check_counts(result)
+                    self.assertIn("H7", result["counts"])
+                    self.assertEqual(result["conversion"]["mode"], "portrait")
+                    self.assertTrue(np.allclose(np.diff(result["x_lines"], n=2), 0))
+                    self.assertTrue(np.allclose(np.diff(result["y_lines"], n=2), 0))
 
     def test_portrait_tiles_count_final_outline_and_include_empty_boards(self):
         image = Image.new("RGBA", (48, 48), (0, 0, 0, 0))
