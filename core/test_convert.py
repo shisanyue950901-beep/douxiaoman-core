@@ -1,0 +1,274 @@
+"""形象图转换、色卡约束及 HTTP 校对页契约。"""
+
+import base64
+from collections import Counter
+from functools import partial
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from io import BytesIO
+import json
+from threading import Thread
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+
+from core.convert import BLANK, SubjectNotFound, convert_image, parse_options
+from core.palette import EXAMPLE_PALETTE, load_palette
+from core.server import RecognitionHandler
+
+
+CARD = {c.code: c.rgb for c in load_palette("mard-221").colors}
+
+
+class ConvertTests(unittest.TestCase):
+    def check_counts(self, result):
+        matrix = result["codes"]
+        self.assertEqual(len(matrix), result["rows"])
+        self.assertTrue(all(len(row) == result["columns"] for row in matrix))
+        counts = Counter(c for row in matrix for c in row if c != result["blank_code"])
+        self.assertEqual(counts, result["counts"])
+        self.assertEqual(counts, result["legend"]["counts"])
+        self.assertEqual(result["legend"]["source"], "generated")
+        self.assertEqual(result["color_count"], len(counts))
+        self.assertEqual(result["total_beads"], sum(counts.values()))
+        self.assertEqual(result["color_stats"], [dict(code=c, recognized=n, legend=n, delta=0)
+                                                  for c, n in sorted(counts.items())])
+        for code in counts:
+            self.assertEqual(result["hex_map"][code], "#%02X%02X%02X" % CARD[code])
+        self.assertLessEqual(len(counts), result["conversion"]["max_colors"])
+
+    def test_full_card_and_caps(self):
+        image = Image.new("RGB", (22, 10))
+        image.putdata(list(CARD.values()))
+        for cap in [1, 7, 16, 221]:
+            with self.subTest(cap=cap):
+                result = convert_image(image, size="22x10", background="keep", max_colors=cap, denoise=False)
+                self.check_counts(result)
+                self.assertEqual(result["total_beads"], 220)
+                if cap == 221:
+                    self.assertEqual([c for row in result["codes"] for c in row], list(CARD))
+
+    def test_default_caps_use_short_side_and_respect_explicit_values(self):
+        self.assertEqual(parse_options({})["max_colors"], 32)
+        for size, limit in [(39, 16), ("40x78", 24), (52, 24), ("104x64", 24),
+                            (65, 32), ("78", 32), (104, 32), (208, 32)]:
+            with self.subTest(size=size):
+                self.assertEqual(parse_options(dict(size=size))["max_colors"], limit)
+                self.assertEqual(parse_options(dict(size=size, max_colors="13"))["max_colors"], 13)
+
+    def test_downsample_preserves_small_saturated_accents_and_dark_line(self):
+        image = Image.new("RGB", (160, 160), CARD["C18"])
+        for x, code in [(22, "G5"), (62, "F19"), (102, "D6")]:
+            image.paste(CARD[code], (x, 42, x + 6, 48))
+        image.paste(CARD["G16"], (0, 80, 160, 160))
+        image.paste(CARD["H7"], (64, 80, 68, 160))
+        result = convert_image(image, size=16, background="keep", max_colors=6)
+        self.check_counts(result)
+        self.assertEqual(result["codes"][4][2:13:4], ["G5", "F19", "D6"])
+        for row in result["codes"][8:]:
+            self.assertLess(max(CARD[row[6]]), 100)
+            self.assertEqual(row[5:8:2], ["G16", "G16"])
+
+    def test_warm_gradient_keeps_distinct_light_and_dark_steps(self):
+        image = Image.new("RGB", (240, 40))
+        steps = "G1 G16 E14 G3 G2 F16 G9 G4 M13 G21 G14 G8".split()
+        for i, code in enumerate(steps):
+            image.paste(CARD[code], (20 * i, 0, 20 * i + 20, 40))
+        result = convert_image(image, background="keep", size="48x8", max_colors=8)
+        self.check_counts(result)
+        row = result["codes"][2]
+        self.assertEqual((row[0], row[-1]), ("G1", "G8"))
+        self.assertGreaterEqual(len(set(row[:24])), 4)
+        self.assertEqual(len(set(row)), 8)
+        self.assertTrue(all(other == row for other in result["codes"]))
+
+    def test_outline_wraps_attached_quarter_cell_stroke_without_covering_it(self):
+        image = Image.new("RGBA", (128, 128), (0, 255, 0, 0))
+        image.paste(CARD["F2"], (0, 0, 64, 128))
+        image.paste(CARD["F2"], (64, 50, 128, 54))
+        result = convert_image(image, size=10, max_colors=2, outline=True)
+        self.check_counts(result)
+        self.assertEqual(result["counts"], {"F2": 36, "H7": 30})
+        self.assertEqual(result["codes"][4], ["H7"] + ["F2"] * 8 + ["H7"])
+        self.assertEqual(result["codes"][3][5:], ["H7"] * 4 + [BLANK])
+
+    def test_flat_matte_fringe_does_not_expand_subject_or_add_white_beads(self):
+        image = Image.new("RGB", (128, 128), "white")
+        fringe = tuple(round(c * 0.3 + 255 * 0.7) for c in CARD["C12"])
+        image.paste(fringe, (15, 15, 113, 113))
+        image.paste(CARD["C12"], (16, 16, 112, 112))
+        result = convert_image(image, size=16)
+        self.assertEqual(result["conversion"]["background_method"], "border")
+        self.assertEqual(result["x_lines"][::16], [16, 112])
+        self.assertEqual(result["counts"], {"C12": 256})
+
+    def test_flat_border_preserves_enclosed_white_and_uses_original_coordinates(self):
+        image = Image.new("RGB", (60, 50), "white")
+        image.paste(CARD["A10"], (10, 5, 30, 45))
+        image.paste("white", (15, 15, 25, 35))
+        cut = convert_image(image, size=16, background="remove")
+        self.check_counts(cut)
+        self.assertEqual(cut["counts"], {"A10": 96, "H2": 32})
+        self.assertEqual(cut["codes"][0], [BLANK] * 4 + ["A10"] * 8 + [BLANK] * 4)
+        self.assertEqual([cut["x_lines"][i] for i in (4, 12)], [10, 30])
+        self.assertEqual([cut["y_lines"][i] for i in (0, 16)], [5, 45])
+        keep = convert_image(image, size="60x50", background="keep")
+        self.assertEqual(keep["counts"], {"A10": 600, "H2": 2400})
+
+    def test_grabcut_on_gradient_is_repeatable_and_retains_silhouette(self):
+        y, x = np.mgrid[0:144, 0:112]
+        rgb = np.stack([180 + y // 4, 182 + y // 4, 185 + y // 4], axis=-1).astype(np.uint8)
+        rgb[((x - 56) / 30)**2 + ((y - 72) / 60)**2 <= 1] = CARD["F2"]
+        image = Image.fromarray(rgb)
+        result = convert_image(image, size=52)
+        self.assertEqual(result, convert_image(image, size=52))
+        self.assertEqual(result["conversion"]["background_method"], "grabcut")
+        self.assertEqual(result["codes"][26][26], "F2")
+        self.assertEqual(result["codes"][0][0], BLANK)
+        self.assertAlmostEqual(result["total_beads"], np.pi * 13 * 26, delta=70)
+        self.check_counts(result)
+
+    def test_textured_jpeg_background_uses_perimeter_seeds(self):
+        noise = np.random.default_rng(82).normal([175, 190, 175], 25, (125, 125, 3))
+        rgb = np.clip(noise, 0, 255).astype(np.uint8)
+        rgb[22:103, 36:89] = [234, 78, 37]
+        stream = BytesIO()
+        Image.fromarray(rgb).save(stream, "JPEG", quality=90)
+        with Image.open(stream) as image:
+            result = convert_image(image, size=52, max_colors=4)
+        self.check_counts(result)
+        self.assertEqual(result["conversion"]["background_method"], "grabcut")
+        self.assertEqual(result["codes"][26][0], BLANK)
+        self.assertEqual(result["codes"][26][26], "A14")
+        self.assertAlmostEqual(result["total_beads"], 52 ** 2 * 53 / 81, delta=150)
+
+    def test_alpha_excludes_hidden_rgb_and_preserves_white_beads(self):
+        image = Image.new("RGBA", (32, 32), (255, 0, 0, 0))
+        image.paste("white", (8, 8, 24, 24))
+        image.paste((0, 255, 0, 0), (12, 12, 20, 20))
+        image.putpixel((8, 8), (255, 0, 0, 0))
+        result = convert_image(image, size=8)
+        self.assertEqual(result["conversion"]["background_method"], "alpha")
+        self.assertEqual(result["counts"], {"H2": 48})
+        self.assertEqual(result["codes"][4][4], BLANK)
+        self.check_counts(result)
+
+    def test_empty_and_indistinguishable_backgrounds(self):
+        with self.assertRaises(SubjectNotFound):
+            convert_image(Image.new("RGBA", (30, 30)))
+        opaque = Image.new("RGB", (8, 8), CARD["C12"])
+        with self.assertRaises(SubjectNotFound):
+            convert_image(opaque, background="remove")
+        result = convert_image(opaque)
+        self.assertEqual(result["conversion"]["background_method"], "fallback_keep")
+        self.assertEqual(result["counts"], {"C12": 78 * 78})
+
+    def test_orientation_and_letterboxing(self):
+        image = Image.new("RGB", (16, 8), CARD["C12"])
+        image.paste(CARD["A10"], (0, 0, 8, 8))
+        image.getexif()[274] = 6
+        result = convert_image(image, size=16, background="keep")
+        self.assertEqual(result["codes"][0], [BLANK] * 4 + ["A10"] * 8 + [BLANK] * 4)
+        self.assertEqual(result["codes"][-1][6], "C12")
+        self.assertEqual(result["counts"], {"A10": 64, "C12": 64})
+
+    def test_outline_has_its_own_beads_inside_budget(self):
+        image = Image.new("RGB", (20, 20), CARD["A10"])
+        for limit in (1, 2):
+            result = convert_image(image, size=12, max_colors=limit, outline=True, background="keep")
+            self.check_counts(result)
+            self.assertEqual(result["counts"], {"H7": 140} if limit == 1 else {"H7": 40, "A10": 100})
+            self.assertEqual(result["codes"][0], [BLANK] + ["H7"] * 10 + [BLANK])
+
+    def test_denoise_merges_near_colors_but_keeps_black_detail(self):
+        image = Image.new("RGB", (12, 12), CARD["H2"])
+        image.putpixel((4, 5), CARD["H9"])
+        image.putpixel((7, 5), CARD["H7"])
+        raw = convert_image(image, size=12, background="keep", denoise=False)
+        clean = convert_image(image, size=12, background="keep")
+        self.assertEqual(raw["counts"], {"H2": 142, "H7": 1, "H9": 1})
+        self.assertEqual(clean["counts"], {"H2": 143, "H7": 1})
+
+    def test_transparent_speck_does_not_change_framing_when_denoised(self):
+        image = Image.new("RGBA", (50, 50))
+        image.paste("white", (10, 10, 40, 40))
+        image.putpixel((0, 0), (0, 0, 0, 255))
+        self.assertEqual(convert_image(image, size=40)["counts"], {"H2": 1600})
+        self.assertEqual(convert_image(image, size=40, denoise=False)["counts"], {"H2": 900, "H7": 1})
+
+
+class ConversionHTTPTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        handler = partial(RecognitionHandler, palette=EXAMPLE_PALETTE, blank_code="S01",
+                          allow_origin="http://localhost:8001")
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        cls.addClassCleanup(cls.server.server_close)
+        thread = Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        cls.addClassCleanup(thread.join)
+        cls.addClassCleanup(cls.server.shutdown)
+        stream = BytesIO()
+        Image.new("RGB", (20, 20), CARD["H2"]).save(stream, "PNG")
+        cls.png = stream.getvalue()
+        cls.data_url = "data:image/png;base64," + base64.b64encode(cls.png).decode("ascii")
+
+    def request(self, path, data=None, mime="image/png", method="POST"):
+        conn = HTTPConnection(*self.server.server_address, timeout=10)
+        try:
+            conn.request(method, path, self.png if data is None else data, {"Content-Type": mime})
+            response = conn.getresponse()
+            self.assertEqual(response.getheader("Access-Control-Allow-Origin"), "http://localhost:8001")
+            body = response.read()
+            return response.status, json.loads(body) if body else None
+        finally:
+            conn.close()
+
+    def test_raw_json_form_and_cors_use_mard_without_recognition(self):
+        self.assertEqual(self.request("/core/convert", b"", method="OPTIONS"), (204, None))
+        with patch("core.recognition.recognize_pattern", side_effect=AssertionError("不应进入识别链")):
+            raw = self.request("/core/convert?size=52&background=keep&outline=true&max_colors=2")
+        self.assertEqual(raw[0], 200)
+        payload = raw[1]
+        self.assertEqual(payload["model_version"], "core-convert-v1")
+        self.assertEqual(payload["counts"], {"H2": 2500, "H7": 200})
+        self.assertEqual(payload["blank_code"], "BLANK")
+        self.assertEqual(payload["cell_ocr"]["status"], "not_run")
+        self.assertEqual(payload["suspicious_cells"], [])
+        body = json.dumps(dict(image=self.data_url, size=52, background="keep", outline=True, max_colors=2))
+        self.assertEqual(self.request("/convert", body, "application/json"), raw)
+        form = (b'--test\r\nContent-Disposition: form-data; name="image"; filename="toy.png"\r\n'
+                b'Content-Type: image/png\r\n\r\n' + self.png + b'\r\n'
+                b'--test\r\nContent-Disposition: form-data; name="size"\r\n\r\n52\r\n'
+                b'--test\r\nContent-Disposition: form-data; name="outline"\r\n\r\n1\r\n--test--\r\n')
+        self.assertEqual(self.request("/core/convert?background=keep&max_colors=2", form,
+                                      "multipart/form-data; boundary=test"), raw)
+
+    def test_reject_bad_parameters_and_mixed_duplicates(self):
+        for query in ("size=0", "size=52x", "size=209", "size=52&size=52", "max_colors=222",
+                      "max_colors=0", "background=no", "outline=maybe", "denoise=", "image=x", "other=1"):
+            with self.subTest(query=query):
+                status, body = self.request("/core/convert?" + query)
+                self.assertEqual((status, body["error"]["code"]), (400, "invalid_request"))
+        for params in (dict(size=False), dict(denoise=[]), dict(max_colors=2.1), dict(outline=True)):
+            data = json.dumps(dict(image=self.data_url, **params))
+            status, body = self.request("/core/convert?outline=1", data, "application/json")
+            self.assertEqual((status, body["error"]["code"]), (400, "invalid_request"))
+
+    def test_upload_limits_and_specific_errors(self):
+        for path, data, mime, expected in (
+            ("/core/convert?background=remove", self.png, "image/png", (422, "subject_not_found")),
+            ("/core/convert", b"bad", "application/octet-stream", (400, "invalid_image")),
+            ("/core/convert", self.png, "text/plain", (415, "unsupported_media_type")),
+        ):
+            status, body = self.request(path, data, mime)
+            self.assertEqual((status, body["error"]["code"]), expected)
+        with patch("core.server._MAX_PIXELS", 399):
+            status, body = self.request("/core/convert")
+            self.assertEqual((status, body["error"]["code"]), (413, "image_too_large"))
+
+
+if __name__ == "__main__":
+    unittest.main()

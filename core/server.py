@@ -1,4 +1,4 @@
-"""用标准库 HTTP 服务提供图纸识别。"""
+"""用标准库 HTTP 服务提供图纸识别与形象图转换。"""
 
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ _MAX_FORM_BYTES = _MAX_IMAGE_BYTES + 64 * 1024
 _MAX_PIXELS = 16_000_000
 _DATA_URL = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,")
 _RECOGNIZE_PATHS = {"/recognize", "/core/recognize"}
+_CONVERT_PATHS = {"/convert", "/core/convert"}
+_POST_PATHS = _RECOGNIZE_PATHS | _CONVERT_PATHS
 
 
 class RequestError(ValueError):
@@ -78,12 +80,12 @@ class RecognitionHandler(BaseHTTPRequestHandler):
         })
 
     def do_OPTIONS(self):
-        if urlsplit(self.path).path not in _RECOGNIZE_PATHS:
+        if urlsplit(self.path).path not in _POST_PATHS:
             self._error(HTTPStatus.NOT_FOUND, "not_found", "没有这个接口")
             return
         self._reply(HTTPStatus.NO_CONTENT)
 
-    def _read_image(self) -> bytes:
+    def _read_image(self, fields: dict | None = None) -> bytes:
         media_type = self.headers.get_content_type()
         limits = {"application/json": _MAX_JSON_BYTES, "multipart/form-data": _MAX_FORM_BYTES,
                   "application/octet-stream": _MAX_IMAGE_BYTES}
@@ -106,6 +108,10 @@ class RecognitionHandler(BaseHTTPRequestHandler):
             prefix = _DATA_URL.match(url) if isinstance(url, str) else None
             if prefix is None:
                 raise ValueError("image 必须是 Base64 编码的图片 Data URL")
+            if fields is not None:
+                for name, value in payload.items():
+                    if name != "image":
+                        fields.setdefault(name, []).append(value)
             body = base64.b64decode(url[prefix.end():], validate=True)
         elif media_type == "multipart/form-data":
             content_type = self.headers["Content-Type"]
@@ -116,6 +122,14 @@ class RecognitionHandler(BaseHTTPRequestHandler):
             parts = [part for part in form.iter_parts() if part.get_param("name", header="Content-Disposition") == "image"]
             if form.defects or len(parts) != 1 or parts[0].is_multipart():
                 raise ValueError("图片表单需要一个 image 文件字段")
+            if fields is not None:
+                for part in form.iter_parts():
+                    if part is parts[0]:
+                        continue
+                    name = part.get_param("name", header="Content-Disposition")
+                    if not name or part.is_multipart() or part.get_filename() is not None:
+                        raise ValueError("转换参数须为简单表单字段")
+                    fields.setdefault(name, []).append(part.get_payload(decode=True).decode("utf-8"))
             body = parts[0].get_payload(decode=True)
         if len(body) > _MAX_IMAGE_BYTES:
             raise RequestError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "image_too_large", "图片超过上传大小限制")
@@ -123,18 +137,21 @@ class RecognitionHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         endpoint = urlsplit(self.path)
-        if endpoint.path not in _RECOGNIZE_PATHS:
+        if endpoint.path not in _POST_PATHS:
             self._error(HTTPStatus.NOT_FOUND, "not_found", "没有这个接口")
             return
+        converting = endpoint.path in _CONVERT_PATHS
         try:
             query = parse_qs(endpoint.query, keep_blank_values=True)
             expected_size = None
-            if "expected_columns" in query or "expected_rows" in query:
+            if not converting and ("expected_columns" in query or "expected_rows" in query):
                 columns, rows = query.get("expected_columns", []), query.get("expected_rows", [])
                 if len(columns) != 1 or len(rows) != 1 or min(int(columns[0]), int(rows[0])) < 2:
                     raise ValueError("expected_columns 与 expected_rows 须同时给出，且均为至少 2 的整数")
                 expected_size = int(columns[0]), int(rows[0])
-            image_bytes = self._read_image()
+            image_bytes = self._read_image(query if converting else None)
+            if converting and any(len(values) != 1 for values in query.values()):
+                raise RequestError(HTTPStatus.BAD_REQUEST, "invalid_request", "转换参数不能重复")
         except RequestError as exc:
             self._error(exc.status, exc.code, str(exc))
             return
@@ -161,6 +178,20 @@ class RecognitionHandler(BaseHTTPRequestHandler):
             return
         except (OSError, ValueError, SyntaxError):
             self._error(HTTPStatus.BAD_REQUEST, "invalid_image", "无法解码图片")
+            return
+
+        if converting:
+            from .convert import SubjectNotFound, convert_image
+
+            try:
+                payload = convert_image(image, **{name: values[0] for name, values in query.items()})
+            except SubjectNotFound as exc:
+                self._error(HTTPStatus.UNPROCESSABLE_ENTITY, "subject_not_found", str(exc))
+                return
+            except ValueError as exc:
+                self._error(HTTPStatus.BAD_REQUEST, "invalid_request", str(exc))
+                return
+            self._reply(HTTPStatus.OK, payload)
             return
 
         try:
@@ -193,7 +224,7 @@ def _check_dependencies() -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="豆小满图纸识别服务")
+    parser = argparse.ArgumentParser(description="豆小满图纸识别与形象图转换服务")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认 127.0.0.1")
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", "8765"),
                         help="监听端口，默认使用 PORT，未设置时为 8765")
