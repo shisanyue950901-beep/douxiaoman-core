@@ -7,6 +7,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from io import BytesIO
 import json
+from pathlib import Path
 from threading import Thread
 import unittest
 from unittest.mock import patch
@@ -14,12 +15,16 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from core.convert import BLANK, SubjectNotFound, convert_image, parse_options
-from core.palette import EXAMPLE_PALETTE, load_palette
+from core.convert import BLANK, SubjectNotFound, _skin_safe_mask, convert_image, parse_options
+from core.palette import EXAMPLE_PALETTE, _rgb_to_lab, load_palette
 from core.server import RecognitionHandler
 
 
 CARD = {c.code: c.rgb for c in load_palette("mard-221").colors}
+HANFU_SAMPLE = (
+    Path(__file__).resolve().parent.parent
+    / "docs/真实样本/2F200998-B2B5-4716-A96A-4FA3179DF9E2-photo-0B2A99BF-910D-43C8-BAA8-89F5499A11F7.jpg"
+)
 
 
 class ConvertTests(unittest.TestCase):
@@ -198,6 +203,61 @@ class ConvertTests(unittest.TestCase):
         self.assertEqual(convert_image(image, size=40)["counts"], {"H2": 1600})
         self.assertEqual(convert_image(image, size=40, denoise=False)["counts"], {"H2": 900, "H7": 1})
 
+    def test_mode_option_and_portrait_skin_forbids_gray_purple(self):
+        for mode in ("auto", "general", "portrait"):
+            self.assertEqual(parse_options(dict(mode=mode))["mode"], mode)
+        with self.assertRaises(ValueError):
+            parse_options(dict(mode="anime"))
+
+        # 模拟冷光欠曝人像肤色（原图接近 E23 紫灰 / H4 中性灰）
+        cool_skin = Image.new("RGB", (48, 48), (147, 132, 139))
+        general = convert_image(cool_skin, size=16, background="keep", max_colors=8, mode="general")
+        self.check_counts(general)
+        self.assertEqual(general["conversion"]["mode"], "general")
+        self.assertTrue(set(general["counts"]).issubset({"E23", "H4", "M10", "E20"}))
+
+        portrait = convert_image(cool_skin, size=16, background="keep", max_colors=8, mode="portrait")
+        self.check_counts(portrait)
+        self.assertEqual(portrait["conversion"]["mode"], "portrait")
+        palette = load_palette("mard-221")
+        card_lab = _rgb_to_lab([c.rgb for c in palette.colors]).astype(np.float32)
+        safe_codes = {palette.colors[i].code for i in np.nonzero(_skin_safe_mask(card_lab))[0]}
+        self.assertTrue(set(portrait["counts"]).issubset(safe_codes), portrait["counts"])
+        for forbidden in ("E23", "H4", "H3", "H20", "H22", "H23", "M10", "M15"):
+            self.assertNotIn(forbidden, portrait["counts"])
+
+        # 人像模式 + 描边 + 极小色数预算不崩溃
+        for limit in (1, 2):
+            outlined = convert_image(cool_skin, size=12, background="keep", max_colors=limit,
+                                     outline=True, mode="portrait")
+            self.check_counts(outlined)
+            self.assertIn("H7", outlined["counts"])
+
+    def test_portrait_hanfu_sample_crop_matting_and_skin_fidelity(self):
+        if not HANFU_SAMPLE.exists():
+            self.skipTest("缺少汉服人像样本")
+        with Image.open(HANFU_SAMPLE) as image:
+            auto = convert_image(image, size=104, max_colors=32)
+            explicit = convert_image(image, size=104, max_colors=32, mode="portrait")
+            general = convert_image(image, size=104, max_colors=32, mode="general")
+        self.check_counts(auto)
+        self.check_counts(general)
+        self.assertEqual(auto, explicit)
+        self.assertEqual(auto["conversion"]["mode"], "portrait")
+        self.assertEqual(auto["conversion"]["background_method"], "grabcut")
+        crop_box = auto["conversion"]["crop_box"]
+        self.assertEqual(len(crop_box), 4)
+        self.assertLess(crop_box[3] - crop_box[1], 1400)
+        self.assertGreater(auto["total_beads"], general["total_beads"])
+        # 确认坐标线单调且落在原图裁剪区域尺度
+        self.assertTrue(all(a < b for a, b in zip(auto["x_lines"], auto["x_lines"][1:])))
+        self.assertTrue(all(a < b for a, b in zip(auto["y_lines"], auto["y_lines"][1:])))
+        # 核心肤色/面部禁止落入大面积灰紫（原通用模式 H4+E23+H23 超 1200 颗）
+        bad_general = sum(general["counts"].get(c, 0) for c in ("H4", "H3", "E23", "H23", "H20", "M15"))
+        bad_portrait = sum(auto["counts"].get(c, 0) for c in ("H4", "H3", "E23", "H23", "H20", "M15"))
+        self.assertGreater(bad_general, 1000)
+        self.assertLess(bad_portrait, 120)
+
 
 class ConversionHTTPTests(unittest.TestCase):
     @classmethod
@@ -248,7 +308,7 @@ class ConversionHTTPTests(unittest.TestCase):
 
     def test_reject_bad_parameters_and_mixed_duplicates(self):
         for query in ("size=0", "size=52x", "size=209", "size=52&size=52", "max_colors=222",
-                      "max_colors=0", "background=no", "outline=maybe", "denoise=", "image=x", "other=1"):
+                      "max_colors=0", "background=no", "mode=bad", "outline=maybe", "denoise=", "image=x", "other=1"):
             with self.subTest(query=query):
                 status, body = self.request("/core/convert?" + query)
                 self.assertEqual((status, body["error"]["code"]), (400, "invalid_request"))
