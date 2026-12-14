@@ -307,7 +307,12 @@ def _compact_fields(cv, rgb):
             label = cv.cvtColor(tile, cv.COLOR_RGB2GRAY)
             fill = np.median(tile.reshape(-1, 3), axis=0)
             polarity = 1 if label.max()+float(label.min()) > 2*np.median(label) else -1
-            yield Field(row, column, fill, _ink(cv, label), _ink(cv, number), False, polarity)
+            ink = _ink(cv, label)
+            if not ink.size and np.ptp(label) >= 30:
+                # Dark ink on a saturated swatch can have very little luma
+                # contrast. Normalize the label only, never the quantity.
+                ink = _ink(cv, cv.normalize(label, None, 0, 255, cv.NORM_MINMAX))
+            yield Field(row, column, fill, ink, _ink(cv, number), False, polarity)
 
 
 def _compact_code(cv, ocr, field, codes, colors):
@@ -320,13 +325,18 @@ def _compact_code(cv, ocr, field, codes, colors):
     visual = _code(cv, ocr, field, codes, colors)
     ocr.SetVariable("tessedit_char_whitelist", "".join(sorted(set("".join(codes)))))
     ocr.SetPageSegMode(PSM.SINGLE_LINE)
-    readings = set()
-    for stretch in (1, 1.22):
+    readings = Counter()
+    for stretch in (1, 1.22, .8):
         _set_ink(cv, ocr, ink, stretch)
         text = ocr.GetUTF8Text().strip()
         if (text in codes and _similarity(text, vector, ratio) > .70
                 and np.linalg.norm(colors[codes.index(text)]-field.rgb) < 85):
-            readings.add(text)
+            readings[text] += 1
     if len(readings) == 1:
-        return readings.pop()
+        return next(iter(readings))
+    if readings:
+        best, count = readings.most_common(1)[0]
+        if count >= 2 and all(other == best or _similarity(best, vector, ratio) >
+                              _similarity(other, vector, ratio) + .04 for other in readings):
+            return best
     return visual if not readings or visual in readings else None

@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .cell_ocr import CellOCR, read_cell_codes
-from .dense_cells import read_printed
+from .dense_cells import page_matches, read_printed, regular_samples
 from .grid import GridDetectionError, locate_grid
 from .legend import Legend, LegendGridEvidence, OCRUnavailableError, read_legend
 from .numbered_grid import strip_scales
@@ -85,7 +85,7 @@ class Recognition(Pattern):
     review_limit: int | None
     suspicious_total: int
     status: str = "ok"
-    model_version: str = "core-review-v7"
+    model_version: str = "core-review-v8"
     cell_ocr: CellOCR = CellOCR("not_found")
 
     def to_payload(self, palette: Palette) -> dict:
@@ -223,6 +223,21 @@ def _color_shift(samples: np.ndarray, palette: Palette, indices: np.ndarray, dis
     return np.zeros(3)
 
 
+def _visual_matches(samples, bright_samples, palette, blank_code, *, calibrate):
+    indices, distances = palette.nearest(samples, 3)
+    offset = _color_shift(samples, palette, indices, distances, blank_code) if calibrate else np.zeros(3)
+    changed = np.zeros(samples.shape[:2], dtype=bool)
+    if np.any(offset):
+        samples = np.clip(samples - offset, 0, 255)
+        bright_samples = np.clip(bright_samples - offset, 0, 255)
+        corrected, distances = palette.nearest(samples, 3)
+        changed = indices[..., 0] != corrected[..., 0]
+        indices = corrected
+
+    candidates = np.asarray([color.code for color in palette.colors])[indices]
+    return samples, bright_samples, indices, distances, changed, candidates
+
+
 def _missing_hints(
     stats: list[ColorStat], codes: np.ndarray, candidates: np.ndarray, distances: np.ndarray,
     blank_code: str | None,
@@ -346,21 +361,14 @@ def recognize_pattern(
     if anchors:
         palette = _calibrate_palette(palette, samples, anchors, blank_code)
         palette_codes = {color.code for color in palette.colors}
-    indices, distances = palette.nearest(samples, 3)
-    offset = _color_shift(samples, palette, indices, distances, blank_code) if not anchors and dense is None else np.zeros(3)
-    changed = np.zeros(samples.shape[:2], dtype=bool)
-    if np.any(offset):
-        samples = np.clip(samples - offset, 0, 255)
-        bright_samples = np.clip(bright_samples - offset, 0, 255)
-        corrected, distances = palette.nearest(samples, 3)
-        changed = indices[..., 0] != corrected[..., 0]
-        indices = corrected
-
-    candidates = np.asarray([color.code for color in palette.colors])[indices]
-    visual_codes = candidates[..., 0]
-    eligible = visual_codes != blank_code if blank_code is not None else np.ones(visual_codes.shape, dtype=bool)
+    auto = dense.samples if dense is not None else None
+    eligible = np.ones(samples.shape[:2], dtype=bool)
     if blank_code is not None:
         palette_codes.remove(blank_code)
+        samples, bright_samples, indices, distances, changed, candidates = _visual_matches(
+            samples, bright_samples, palette, blank_code, calibrate=not anchors,
+        )
+        eligible = candidates[..., 0] != blank_code
     if dense is not None:
         legend_counts = dense.footer.counts
         unread_slots = dense.footer.unread
@@ -368,12 +376,14 @@ def recognize_pattern(
         printed, cell_ocr = dense.printed, dense.info
     else:
         grid_evidence = LegendGridEvidence()
+        swatches = []
         unread_slots = []
         legend_error = None
         try:
             legend_status, legend_counts = read_legend(
                 pixels, x_lines, y_lines, palette_codes, require_ocr=require_ocr, grid_evidence=grid_evidence,
                 legend_strip=screenshot.legend if screenshot is not None else None, unread=unread_slots,
+                swatches=swatches,
                 palette_rgb={color.code: color.rgb for color in palette.colors if color.code in palette_codes},
             )
         except OCRUnavailableError as exc:
@@ -391,14 +401,31 @@ def recognize_pattern(
         )
         if legend_error is not None:
             raise legend_error
+        if not anchors and blank_code is None:
+            auto = regular_samples(rgb, x_lines, y_lines, transform, printed)
+            if auto is not None:
+                samples = bright_samples = auto.fill
+                spread = np.zeros_like(auto.contrast)
+    if blank_code is None:
+        samples, bright_samples, indices, distances, changed, candidates = _visual_matches(
+            samples, bright_samples, palette, blank_code, calibrate=not anchors and auto is None,
+        )
+    visual_codes = candidates[..., 0]
+    fallback = {}
+    if auto is not None and dense is None:
+        printed, fallback = page_matches(auto, printed, swatches, palette, visual_codes)
+        cell_ocr = replace(cell_ocr, status="available" if printed else "not_found", accepted=len(printed))
     selected = visual_codes.copy()
     for cell, code in printed.items():
         selected[cell] = code
     conflicts = selected != visual_codes
     cell_ocr = replace(cell_ocr, conflicts=int(conflicts.sum()))
-    if dense is not None and dense.samples.blank.any():
+    for cell, code in fallback.items():
+        selected[cell] = code
+    inferred = (selected != visual_codes) & ~conflicts
+    if auto is not None and auto.blank.any():
         selected = selected.astype(object)
-        selected[dense.samples.blank] = None
+        selected[auto.blank] = None
     codes = selected.tolist()
     counts = _counts(codes)
     if blank_code is not None:
@@ -416,8 +443,10 @@ def recognize_pattern(
     )
     conflict_score = round(max(0, min(0.60, confidence_threshold - 0.001)), 3)
     confidence[conflicts] = np.minimum(confidence[conflicts], conflict_score)
+    confidence[inferred] = np.minimum(confidence[inferred], .60)
+    if auto is not None:
+        confidence[auto.blank & ~legend_review] = .95
     if dense is not None:
-        confidence[dense.samples.blank] = .95
         confidence[dense.uncertain] = np.minimum(confidence[dense.uncertain], .60)
     flagged = np.argwhere((confidence < confidence_threshold) | conflicts)
     # np.argwhere 已按行列排序。先列出证据冲突，再按分数和行列排序。
@@ -426,7 +455,8 @@ def recognize_pattern(
     suspicious = []
     for row, column in flagged[order[:review_limit]]:
         reasons = []
-        if visual[row, column] < confidence_threshold or (dense is not None and dense.uncertain[row, column]):
+        if (visual[row, column] < confidence_threshold or inferred[row, column]
+                or (dense is not None and dense.uncertain[row, column])):
             reasons.append("low_visual_confidence")
         if changed[row, column]:
             reasons.append("color_shift")
